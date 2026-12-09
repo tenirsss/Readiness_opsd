@@ -1,0 +1,10 @@
+# Isolated CPU FAISS retrieval server dependencies (Python 3.10 recommended).
+# Verified working on Linux x86_64 CPU nodes with Wiki-18 e5_Flat.index (61 GB).
+faiss-cpu>=1.8.0,<1.10
+torch>=2.4.0,<2.8
+transformers>=4.46.0,<4.58
+datasets>=2.21.0,<4.0
+fastapi>=0.115.0,<0.145
+uvicorn>=0.29.0,<0.56
+pydantic>=2.10.0,<3.0
+numpy>=1.26.4,<2.3
