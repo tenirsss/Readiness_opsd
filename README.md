@@ -8,7 +8,8 @@
 
 ## <img src="https://api.iconify.design/fluent-emoji-flat/megaphone.svg" width="28" height="28" align="absmiddle" alt=""> News
 
-- **[Reproduction Guide]** Looking to reproduce our Direct 3B extensions (**Dynamic Frontier**, **Post-Readiness**, **HCR**, **PoE**) and **51,713-question 7-domain native evaluation** end-to-end (including Docker image, public-space models, datasets, preprocessing, and reference results)? See **[REPRODUCE.md](REPRODUCE.md)**.
+- **[Method & Developer Guide]** Want to understand the full methodology (**Dynamic Frontier OPSD** + **Outcome-Signed Direct-Action Counterfactual Attribution**), empirical lessons, code architecture, and modification cookbook before editing the repo? See **[METHOD.md](METHOD.md)**.
+- **[Reproduction Guide]** Looking to reproduce our Direct 3B extensions (**Dynamic Frontier**, **Post-Readiness**, **HCR**, **PoE**, **Counterfactual Attribution**) and **51,713-question 7-domain native evaluation** end-to-end (including Docker image, public-space models, datasets, preprocessing, and pending TODOs)? See **[REPRODUCE.md](REPRODUCE.md)**.
 - **[2026.08.04]** We released the code for EviSD.
 
 ## <img src="https://api.iconify.design/fluent-emoji-flat/brain.svg" width="28" height="28" align="absmiddle" alt=""> Overview

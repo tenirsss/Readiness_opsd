@@ -1,6 +1,8 @@
 # EviSD-Extended: Agent-Ready End-to-End Reproduction Guide
 
 > **Target audience**: A fresh AI coding agent or researcher cloning this repository on the Inspire (启智) cluster (or any 8×H100 / 8×H200 / 4×H100 Linux GPU cluster). Following this document step-by-step reproduces our full **Direct 3B** training runs, ablations, and **51,713-question 7-domain native evaluations** using only this repo, our Docker image, public-space base models, and public HuggingFace datasets.
+>
+> **Looking for the detailed method formulation, failure lessons, code dataflow, and modification guide?** Read **[METHOD.md](METHOD.md)** first.
 
 ---
 
