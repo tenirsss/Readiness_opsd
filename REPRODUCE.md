@@ -236,6 +236,7 @@ bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --check
 | `frontier_cf_traj_poe` | Dynamic Frontier + Within-Trajectory CF Attribution | `post_readiness.mode=cf_attr_traj_poe, beta_post=0.45, clip_post=3.0` |
 | `frontier_cf_k2p_poe` | Dynamic Frontier + Turn>=2 Dedup-Doc CF Attribution | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, beta_post=0.45, clip_post=3.0` |
 | `frontier_cf_signed_act_k2p` | Dynamic Frontier + Direct-Action Adv-Signed Turn>=2 CF Attribution | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0` |
+| `cf_signed_act_k2p` | Standalone New Post Ablation (no Dynamic Frontier) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0` |
 
 ### 5.3 Launch Command (Foreground Single-Job with Built-In CPU Retriever)
 
@@ -337,21 +338,14 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
 
 ---
 
-## 8. Pending Experiments & Ablation TODOs
+## 8. Pending Experiments & Post Ablation TODOs
 
-### 8.1 High-Priority Pending Run: `frontier_cf_signed_act_k2p`
-- [ ] **Train `csy-evisd-direct-frontier-cf-signed-act-k2p`** (8×H100 80GB, 300 steps, `EVISD_H8_PROFILE=80_fast`, `EVISD_RETRIEVAL_THREADS=48`):
+> **Note on Old vs. New `post` Definition**: The completed `direct_post` (`42.46%`) ablation corresponds to the **old Stop-Odds Readiness** definition (frozen ref model $\Delta S_k$ at `<answer>`/`<search>` boundary). The new **Counterfactual Tool Attribution (`cf_attr_poe`)** replaces $\Delta S_k$ with actor self-interventional document ablation $U_k$, so its standalone & component ablations below are tracked separately.
+
+### 8.1 In-Progress Main Run & Scheduled Evaluation: `frontier_cf_signed_act_k2p`
+- [ ] **Monitor `csy-evisd-direct-frontier-cf-signed-act-k2p`** (running since `2026-12-11 07:46 UTC`, ~15h expected for 300 steps on 8×H100 `80_fast`, `EVISD_RETRIEVAL_THREADS=48`):
   - **Config**: Dynamic Frontier (`enable_remaining_mask=True, enable_hop_progressive=True, empty_gap_mode=penalize`) + `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0`.
-  - **Training command**:
-    ```bash
-    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    EVISD_H8_PROFILE=80_fast \
-    EVISD_RETRIEVAL_THREADS=48 \
-    EVISD_RETRIEVAL_PORT=8014 \
-    bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --with-retrieval \
-      2>&1 | tee outputs/direct_3b/run_direct_frontier_cf_signed_act_k2p.log
-    ```
-- [ ] **Evaluate `direct_frontier_cf_signed_act_k2p{300,200,100}`** on the full 51,713-question 7-domain native benchmark (4×H100 80GB, `EVISD_EVAL_RETRIEVAL_THREADS=32`):
+- [ ] **Evaluate `direct_frontier_cf_signed_act_k2p{300,200,100}`** upon training completion on the full 51,713-question 7-domain native benchmark (4×H100 80GB, `EVISD_EVAL_RETRIEVAL_THREADS=32`, submit under `公共科研项目`):
     ```bash
     CUDA_VISIBLE_DEVICES=0,1,2,3 \
     EVISD_EVAL_RETRIEVAL_THREADS=32 \
@@ -362,18 +356,31 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
       2>&1 | tee outputs/direct_3b/evaluation/run_eval_frontier_cf_signed_act_k2p.log
     ```
 
-### 8.2 Recommended Ablation Backlog (Run After `frontier_cf_signed_act_k2p` Results)
-- [ ] **Post-Readiness / CF-Attribution Standalone vs. Combined (`2×2` Factorial)**:
-  - `direct_post` (`42.46%`) vs. `direct_frontier` (`42.88%`) vs. `direct_frontier_post` (`41.88%`) already covers the original multiplicative `2×2` factorial; if `frontier_cf_signed_act_k2p` beats `frontier` (`42.88%`), add `cf_signed_act_k2p` **without** frontier (`teacher_privilege.enable_remaining_mask=False teacher_privilege.enable_hop_progressive=False`) to complete the clean `2×2` factorial.
-- [ ] **Component Ablations on `frontier_cf_signed_act_k2p`** (only needed if it becomes the final main method):
-  - `cf_direct_action=False` (already covered by `frontier_cf_k2p_poe` if `cf_sign_by_adv=False`; isolate `cf_sign_by_adv=True` alone vs. `cf_direct_action=True` alone).
-  - `enable_k1=True` vs. `enable_k1=False` and `dedup_doc_u=False` vs. `True` (already partially contrasted by `cf_poe` `41.32%` vs. `cf_k2p_poe` `41.33%`).
-- [ ] **Standalone Post-Readiness (`direct_post`, `42.46%`) Internal Ablations** (if `post` / stop-odds readiness is retained as a core component in the paper):
-  - `direct_post` without EviSD pre-distillation (`algorithm.evisd.enable=False`, pure GRPO + post-readiness).
-  - `post_readiness.enable_k1=False` on `direct_post` (isolating Turn 1 vs. Turn >= 2 readiness contribution, especially on MuSiQue `18.58%`).
-  - `beta_post` sensitivity (`0.5` / `1.0` / `2.0`) or `group_zscore_mult` vs. uncentered delta.
-- [ ] **Complete Step-100 / Step-200 Native Eval for Baselines**:
-  - Merge & evaluate `direct_orig{100,200}` and `direct_frontier{100,200}` (if step-progression curves are needed in the paper; note that FSDP checkpoints for `orig`/`frontier` require re-run only if step-100/200 curves are plotted, since step-300 merged HF models are archived).
+### 8.2 New Post (Counterfactual Attribution) Ablation TODOs
+- [ ] **Ablation 1 — Standalone New Post (`cf_signed_act_k2p`, without Dynamic Frontier)** *(completes the `2×2` factorial: `orig` / `frontier` / `cf_signed_act_k2p` / `frontier_cf_signed_act_k2p`)*:
+    ```bash
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+    EVISD_H8_PROFILE=80_fast \
+    EVISD_RETRIEVAL_THREADS=48 \
+    EVISD_RETRIEVAL_PORT=8014 \
+    bash scripts/repro/run_direct_3b.sh cf_signed_act_k2p --with-retrieval \
+      2>&1 | tee outputs/direct_3b/run_direct_cf_signed_act_k2p.log
+    ```
+- [ ] **Ablation 2 — Isolate `cf_direct_action` vs. `cf_sign_by_adv`** *(run if `frontier_cf_signed_act_k2p` outperforms `frontier` 42.88%)*:
+  - Both OFF (`cf_direct_action=False, cf_sign_by_adv=False`) is already measured by `frontier_cf_k2p_poe` (`41.33%`); both ON is `frontier_cf_signed_act_k2p`.
+  - Run at least one intermediate point to decouple their individual effects:
+    - **Direct-action only** (`cf_direct_action=True, cf_sign_by_adv=False`):
+      ```bash
+      bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --with-retrieval \
+        post_readiness.cf_sign_by_adv=False \
+        trainer.experiment_name=direct_frontier_cf_act_k2p_Qwen2.5-3B-Instruct
+      ```
+    - *(Optional)* **Sign-by-adv only** (`cf_direct_action=False, cf_sign_by_adv=True`):
+      ```bash
+      bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --with-retrieval \
+        post_readiness.cf_direct_action=False \
+        trainer.experiment_name=direct_frontier_cf_signed_full_k2p_Qwen2.5-3B-Instruct
+      ```
 
 ---
 
