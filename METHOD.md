@@ -159,7 +159,7 @@ Use this quick checklist when modifying or extending the method:
 
 1. **Modifying Ex-Ante Frontier Privilege** (coverage criteria, hop-gating heuristics, empty-gap behavior):
    - Edit `_covered`, `_title_reachable`, `select_evidence`, or `modulation_and_metrics` in `verl/trainer/ppo/teacher_privilege.py`.
-   - Run `CUDA_VISIBLE_DEVICES="" python tests/test_dyn_frontier.py` (if present) and `tests/test_cf_attr_poe.py`.
+   - Run `CUDA_VISIBLE_DEVICES="" python tests/test_dyn_frontier_sanity.py` and `tests/test_cf_attr_poe.py`.
 2. **Modifying Ex-Post Counterfactual Attribution** (ablation operator, target span, pooling, or normalization):
    - Edit `_ablate_last_observation`, `prepare_counterfactual_pairs`, `build_counterfactual_batch`, or `compute_cf_attr_log_odds` in `verl/trainer/ppo/post_readiness.py`.
    - Update `validate_post_config` if adding constraints; add unit tests in `tests/test_cf_attr_poe.py`.
