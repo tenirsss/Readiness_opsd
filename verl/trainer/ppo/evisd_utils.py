@@ -60,6 +60,7 @@ def apply_evisd_advantage_modulation(
     return_intermediates: bool = False,
     search_score_policy: torch.Tensor | None = None,
     post_log_odds: torch.Tensor | None = None,
+    sign_post_by_adv: bool = False,
 ) -> tuple[torch.Tensor, dict] | tuple[torch.Tensor, dict, dict]:
     """
     Apply EviSD's bounded correction to outcome-derived GRPO credit.
@@ -76,15 +77,21 @@ def apply_evisd_advantage_modulation(
     delta = torch.nan_to_num(delta, nan=0.0, posinf=0.0, neginf=0.0)
     advantages_before = advantages.clone()
     advantages = torch.nan_to_num(advantages, nan=0.0, posinf=0.0, neginf=0.0)
+    effective_post_log_odds = post_log_odds
+    if sign_post_by_adv and post_log_odds is not None:
+        effective_post_log_odds = torch.sign(advantages) * post_log_odds.to(
+            device=advantages.device, dtype=advantages.dtype
+        )
+
     effective_mask = response_mask
     if modulation_mask is not None:
         mod_mask = modulation_mask.to(device=response_mask.device, dtype=response_mask.dtype)
-        if post_log_odds is not None:
-            post_mask = (post_log_odds.to(device=response_mask.device) != 0).to(dtype=response_mask.dtype)
+        if effective_post_log_odds is not None:
+            post_mask = (effective_post_log_odds.to(device=response_mask.device) != 0).to(dtype=response_mask.dtype)
             mod_mask = torch.maximum(mod_mask, post_mask)
         effective_mask = response_mask * mod_mask
 
-    evisd_score = evisd_scores(delta, beta, search_score_policy, post_log_odds=post_log_odds)
+    evisd_score = evisd_scores(delta, beta, search_score_policy, post_log_odds=effective_post_log_odds)
     evisd_bonus = evisd_lambda * advantages.abs() * evisd_score * effective_mask
     new_advantages = torch.nan_to_num(
         (advantages + evisd_bonus) * response_mask,

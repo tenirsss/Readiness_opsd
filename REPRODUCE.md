@@ -10,39 +10,45 @@ This repository extends [JiananXie/EviSD](https://github.com/JiananXie/EviSD) wi
 
 1. **Dynamic Frontier Teacher Privilege** (`verl/trainer/ppo/teacher_privilege.py`):
    - `teacher_privilege.enable_remaining_mask=True` & `enable_hop_progressive=True` (`coverage_recall_thresh=0.65`, `empty_gap_mode=penalize`) to dynamically gate privileged supporting evidence by already-retrieved coverage and hop progress.
-2. **Post-Readiness Credit Assignment & Fusion Variants** (`verl/trainer/ppo/post_readiness.py`, `verl/trainer/ppo/evisd_utils.py`, `verl/trainer/ppo/evisd_ray_trainer.py`, `verl/workers/fsdp_workers.py`):
+2. **Post-Readiness Credit Assignment & Counterfactual Attribution Fusion Variants** (`verl/trainer/ppo/post_readiness.py`, `verl/trainer/ppo/evisd_utils.py`, `verl/trainer/ppo/evisd_ray_trainer.py`, `verl/workers/fsdp_workers.py`):
    - `post` (`group_zscore_mult` / `multiplicative`) — standalone post-readiness ablation.
    - `frontier_post` — Dynamic Frontier + multiplicative post-readiness.
    - `frontier_v25_post` (`regime_aware_additive`, `action_only`, `enable_k1=False`, `tau_turn2plus=2.5`, `k2p_neg_deadzone=1.0`, `group_gate_mode=skip_all_correct`).
    - `frontier_hcr` — Hierarchical Credit Redistribution (`pre_injection_mode=hcr_token_reweight`, `post_readiness.mode=hcr_turn_reweight`).
    - `frontier_poe` — PoE Log-Ratio Fusion (`post_readiness.mode=poe_log_ratio`, `beta_post=0.8`).
+   - `frontier_cf_poe` — Dual Self-Interventional Ex-Post Counterfactual Tool Attribution (`post_readiness.mode=cf_attr_poe`, `beta_post=0.45`, `clip_post=3.0`).
+   - `frontier_cf_traj_poe` — Within-Trajectory Counterfactual Tool Attribution (`post_readiness.mode=cf_attr_traj_poe`, `beta_post=0.45`, `clip_post=3.0`).
+   - `frontier_cf_k2p_poe` — Turn >= 2 Counterfactual Attribution with same-doc pooling (`enable_k1=False`, `dedup_doc_u=True`).
+   - `frontier_cf_signed_act_k2p` — Direct-Action Advantage-Signed Turn >= 2 Counterfactual Attribution (`enable_k1=False`, `dedup_doc_u=True`, `cf_direct_action=True`, `cf_sign_by_adv=True`, `beta_post=0.45`, `clip_post=3.0`).
 3. **High-Throughput CPU FAISS Retrieval & H100/H200 Profiles**:
    - `retrieval_h8.sh` + `search_r1/search/retrieval_server.py`: auto-scales CPU FAISS OpenMP/MKL threads by container `nproc` (`>=120` → 48 threads; `>=64` → 32 threads; `>=32` → 16 threads; else 8).
    - `scripts/repro/run_direct_3b.sh`: supports `EVISD_H8_PROFILE={80, 80_fast, 141, 141_fast}` and single-command foreground launch (`--with-retrieval`) via `scripts/repro/launch_with_retrieval.py`.
 4. **Portable 51,713-Question 7-Domain Native Evaluation Harness**:
    - `scripts/repro/native_eval/{run_native_eval.sh, evaluate.py, summarize_shards.py}`: auto-merges 8-rank FSDP actor checkpoints via `scripts/model_merger.py`, starts a local CPU FAISS retriever, runs multi-GPU sharded greedy vLLM rollout through the exact native `SearchEnvironmentManager` + `TrajectoryCollector`, and writes per-checkpoint `summary.json` and combined `summary_report.md`.
-5. **Unit & Regression Test Suite**:
-   - 9 standalone unit/regression test scripts under `tests/test_*.py` covering all modes (`dyn_frontier`, `post_readiness`, `additive_readiness`, `regime_aware`, `v25`, `unified_additive_v3`, `hcr_redistribution`, `poe_log_ratio`, `direct_dataset_compat`).
+5. **Offline Counterfactual Diagnostics & Unit/Regression Test Suite**:
+   - `scripts/diagnose_counterfactual_tool_attr.py` and `scripts/diagnose_counterfactual_tool_attr_v2.py` (offline direct-action / full-response counterfactual attribution vs. stop-odds diagnostics).
+   - 10 standalone unit/regression test scripts under `tests/test_*.py` covering all modes (`dyn_frontier`, `post_readiness`, `additive_readiness`, `regime_aware`, `v25`, `unified_additive_v3`, `hcr_redistribution`, `poe_log_ratio`, `cf_attr_poe`, `direct_dataset_compat`).
 
 ### Key Files Added / Modified
 | Path | Role |
 |---|---|
 | `verl/trainer/ppo/teacher_privilege.py` | Dynamic frontier remaining-evidence masking & hop-progressive privilege |
-| `verl/trainer/ppo/post_readiness.py` | Post-readiness log-prob delta computation & fusion modes (`multiplicative`, `regime_aware_additive`, `hcr_turn_reweight`, `poe_log_ratio`) |
-| `verl/trainer/ppo/evisd_ray_trainer.py` | Training loop integration, `save_before_validation`, action credit & diagnostics logging |
+| `verl/trainer/ppo/post_readiness.py` | Post-readiness & actor self-interventional counterfactual attribution modes (`multiplicative`, `regime_aware_additive`, `hcr_turn_reweight`, `poe_log_ratio`, `cf_attr_poe`, `cf_attr_traj_poe`) |
+| `verl/trainer/ppo/evisd_ray_trainer.py` | Training loop integration, counterfactual pair scoring, `save_before_validation`, action credit & diagnostics logging |
 | `verl/trainer/ppo/evisd_teacher.py` | Privileged context extraction (`_extract_supporting_evidence`, `_extract_answer_aliases`) |
-| `verl/trainer/ppo/evisd_utils.py` | Pre-injection modes (`hcr_token_reweight`, `centered_clipped_additive`, etc.) & config validation |
+| `verl/trainer/ppo/evisd_utils.py` | Pre-injection modes, advantage-signed post log-odds modulation (`sign_post_by_adv`), & config validation |
 | `verl/workers/fsdp_workers.py` | `ActorRolloutRefWorker.compute_post_readiness` FSDP forward worker |
-| `verl/trainer/config/ppo_trainer.yaml` | Default Hydra config sections for `algorithm.evisd`, `teacher_privilege`, `post_readiness` |
+| `verl/trainer/config/ppo_trainer.yaml` | Default Hydra config sections for `algorithm.evisd`, `teacher_privilege`, `post_readiness` (incl. `dedup_doc_u`, `cf_direct_action`, `cf_sign_by_adv`) |
 | `agent_system/environments/env_package/search/projection.py` | Search action parsing & formatting |
 | `search_r1/search/retrieval_server.py` | Local HTTP FAISS retrieval server (`/retrieve`, `/openapi.json`) |
 | `retrieval_h8.sh` | Portable CPU FAISS server launcher with `nproc`-based thread auto-scaling |
 | `scripts/check_evisd_evidence.py` | Dataset schema/answer audit & evidence-complete subset builder |
+| `scripts/diagnose_counterfactual_tool_attr*.py` | Offline counterfactual tool attribution diagnostics (v1 & v2 direct-action/full-response) |
 | `scripts/repro/run_direct_3b.sh` | Unified portable 8-GPU training launcher for all Direct 3B/7B variants |
 | `scripts/repro/launch_with_retrieval.py` | Co-launches CPU FAISS retriever + trainer in one foreground job with clean shutdown |
 | `scripts/repro/native_eval/` | Portable multi-GPU 51,713-question 7-domain native evaluation harness |
 | `requirements-retriever.txt` | Isolated CPU FAISS retrieval server Python dependencies |
-| `tests/test_*.py` | 9 unit & numerical regression test suites |
+| `tests/test_*.py` | 10 unit & numerical regression test suites (including `tests/test_cf_attr_poe.py`) |
 
 ---
 
@@ -186,6 +192,7 @@ for t in \
   tests/test_unified_additive_v3.py \
   tests/test_hcr_redistribution.py \
   tests/test_poe_log_ratio.py \
+  tests/test_cf_attr_poe.py \
   tests/test_direct_dataset_compat.py; do
   CUDA_VISIBLE_DEVICES="" python "$t"
 done
@@ -197,6 +204,10 @@ bash scripts/repro/run_direct_3b.sh frontier_post --check
 bash scripts/repro/run_direct_3b.sh frontier_v25_post --check
 bash scripts/repro/run_direct_3b.sh frontier_hcr --check
 bash scripts/repro/run_direct_3b.sh frontier_poe --check
+bash scripts/repro/run_direct_3b.sh frontier_cf_poe --check
+bash scripts/repro/run_direct_3b.sh frontier_cf_traj_poe --check
+bash scripts/repro/run_direct_3b.sh frontier_cf_k2p_poe --check
+bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --check
 ```
 
 ---
@@ -221,6 +232,10 @@ bash scripts/repro/run_direct_3b.sh frontier_poe --check
 | `frontier_v25_post` | Dynamic Frontier + Regime-Aware Additive v2.5 | `mode=regime_aware_additive, alpha=0.15, action_only, enable_k1=False, tau_turn2plus=2.5, k2p_neg_deadzone=1.0, skip_all_correct` |
 | `frontier_hcr` | Dynamic Frontier + HCR Credit Redistribution | `pre_injection_mode=hcr_token_reweight (eta=0.25, clip=2.0), post=hcr_turn_reweight (eta=0.5, clip=3.0)` |
 | `frontier_poe` | Dynamic Frontier + PoE Log-Ratio Fusion | `post_readiness.mode=poe_log_ratio, beta_post=0.8` |
+| `frontier_cf_poe` | Dynamic Frontier + Counterfactual Tool Attribution PoE | `post_readiness.mode=cf_attr_poe, beta_post=0.45, clip_post=3.0` |
+| `frontier_cf_traj_poe` | Dynamic Frontier + Within-Trajectory CF Attribution | `post_readiness.mode=cf_attr_traj_poe, beta_post=0.45, clip_post=3.0` |
+| `frontier_cf_k2p_poe` | Dynamic Frontier + Turn>=2 Dedup-Doc CF Attribution | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, beta_post=0.45, clip_post=3.0` |
+| `frontier_cf_signed_act_k2p` | Dynamic Frontier + Direct-Action Adv-Signed Turn>=2 CF Attribution | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0` |
 
 ### 5.3 Launch Command (Foreground Single-Job with Built-In CPU Retriever)
 
@@ -300,26 +315,69 @@ Outputs are written to `$EVISD_EVAL_OUTPUT_DIR` (default `outputs/direct_3b/eval
 
 All numbers below are from our verified **51,713-question** greedy native rollout (`temperature=0`, `topk=3`, `max_steps=4`, `max_prompt_length=4096`, `max_response_length=512`, Wiki-18 E5-Flat CPU retriever):
 
-| Domain (Rows) | `orig300` | `frontier300` | `post300` | `frontier_post300` | `v25_post300` | `hcr300` | `poe300` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| NQ (3,610) | 47.09% | 46.34% | 47.09% | 47.15% | 46.32% | 46.76% | 47.20% |
-| TriviaQA (11,313) | 62.19% | 62.34% | 63.18% | 62.51% | 61.76% | 61.71% | 62.02% |
-| PopQA (14,267) | 44.50% | 47.30% | 46.64% | 47.27% | 43.80% | 47.00% | 45.77% |
-| HotpotQA (7,405) | 42.21% | 42.26% | 42.75% | 42.07% | 41.36% | 41.27% | 42.16% |
-| 2WikiMultiHopQA (12,576) | 42.47% | 44.77% | 42.17% | 40.06% | 41.42% | 41.32% | 41.28% |
-| MuSiQue (2,417) | 16.34% | 17.17% | 18.58% | 17.34% | 17.75% | 15.68% | 16.05% |
-| Bamboogle (125) | 32.80% | 40.00% | 36.80% | 36.80% | 32.00% | 33.60% | 30.40% |
-| **7-Domain Macro EM** | **41.09%** | **42.88%** | **42.46%** | **41.88%** | **40.63%** | **41.05%** | **40.70%** |
+| Domain (Rows) | `orig300` | `frontier300` | `post300` | `frontier_post300` | `v25_post300` | `hcr300` | `poe300` | `cf_poe300` | `cf_k2p_poe300` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| NQ (3,610) | 47.09% | 46.34% | 47.09% | 47.15% | 46.32% | 46.76% | 47.20% | 47.15% | 45.18% |
+| TriviaQA (11,313) | 62.19% | 62.34% | 63.18% | 62.51% | 61.76% | 61.71% | 62.02% | **63.32%** | 62.13% |
+| PopQA (14,267) | 44.50% | **47.30%** | 46.64% | 47.27% | 43.80% | 47.00% | 45.77% | 46.13% | 44.11% |
+| HotpotQA (7,405) | 42.21% | 42.26% | **42.75%** | 42.07% | 41.36% | 41.27% | 42.16% | 42.47% | 42.70% |
+| 2WikiMultiHopQA (12,576) | 42.47% | **44.77%** | 42.17% | 40.06% | 41.42% | 41.32% | 41.28% | 43.21% | 42.29% |
+| MuSiQue (2,417) | 16.34% | 17.17% | **18.58%** | 17.34% | 17.75% | 15.68% | 16.05% | 16.55% | 17.67% |
+| Bamboogle (125) | 32.80% | **40.00%** | 36.80% | 36.80% | 32.00% | 33.60% | 30.40% | 30.40% | 35.20% |
+| **7-Domain Macro EM** | **41.09%** | **42.88%** | **42.46%** | **41.88%** | **40.63%** | **41.05%** | **40.70%** | **41.32%** | **41.33%** |
 
 Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
 - `direct_post`: `37.05% → 41.12% → 42.46%`
 - `direct_frontier_post`: `37.76% → 41.08% → 41.88%`
+- `direct_frontier_cf_k2p_poe`: `38.60% → 40.17% → 41.33%`
+- `direct_frontier_cf_poe`: `37.05% → 40.75% → 41.32%`
 - `direct_frontier_hcr`: `37.70% → 40.85% → 41.05%`
+- `direct_frontier_poe`: `38.10% → 40.35% → 40.70%`
 - `direct_frontier_v25_post`: `37.72% → 39.81% → 40.63%`
 
 ---
 
-## 8. Operational Notes & Troubleshooting
+## 8. Pending Experiments & Ablation TODOs
+
+### 8.1 High-Priority Pending Run: `frontier_cf_signed_act_k2p`
+- [ ] **Train `csy-evisd-direct-frontier-cf-signed-act-k2p`** (8×H100 80GB, 300 steps, `EVISD_H8_PROFILE=80_fast`, `EVISD_RETRIEVAL_THREADS=48`):
+  - **Config**: Dynamic Frontier (`enable_remaining_mask=True, enable_hop_progressive=True, empty_gap_mode=penalize`) + `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0`.
+  - **Training command**:
+    ```bash
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+    EVISD_H8_PROFILE=80_fast \
+    EVISD_RETRIEVAL_THREADS=48 \
+    EVISD_RETRIEVAL_PORT=8014 \
+    bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --with-retrieval \
+      2>&1 | tee outputs/direct_3b/run_direct_frontier_cf_signed_act_k2p.log
+    ```
+- [ ] **Evaluate `direct_frontier_cf_signed_act_k2p{300,200,100}`** on the full 51,713-question 7-domain native benchmark (4×H100 80GB, `EVISD_EVAL_RETRIEVAL_THREADS=32`):
+    ```bash
+    CUDA_VISIBLE_DEVICES=0,1,2,3 \
+    EVISD_EVAL_RETRIEVAL_THREADS=32 \
+    bash scripts/repro/native_eval/run_native_eval.sh \
+      direct_frontier_cf_signed_act_k2p300 \
+      direct_frontier_cf_signed_act_k2p200 \
+      direct_frontier_cf_signed_act_k2p100 \
+      2>&1 | tee outputs/direct_3b/evaluation/run_eval_frontier_cf_signed_act_k2p.log
+    ```
+
+### 8.2 Recommended Ablation Backlog (Run After `frontier_cf_signed_act_k2p` Results)
+- [ ] **Post-Readiness / CF-Attribution Standalone vs. Combined (`2×2` Factorial)**:
+  - `direct_post` (`42.46%`) vs. `direct_frontier` (`42.88%`) vs. `direct_frontier_post` (`41.88%`) already covers the original multiplicative `2×2` factorial; if `frontier_cf_signed_act_k2p` beats `frontier` (`42.88%`), add `cf_signed_act_k2p` **without** frontier (`teacher_privilege.enable_remaining_mask=False teacher_privilege.enable_hop_progressive=False`) to complete the clean `2×2` factorial.
+- [ ] **Component Ablations on `frontier_cf_signed_act_k2p`** (only needed if it becomes the final main method):
+  - `cf_direct_action=False` (already covered by `frontier_cf_k2p_poe` if `cf_sign_by_adv=False`; isolate `cf_sign_by_adv=True` alone vs. `cf_direct_action=True` alone).
+  - `enable_k1=True` vs. `enable_k1=False` and `dedup_doc_u=False` vs. `True` (already partially contrasted by `cf_poe` `41.32%` vs. `cf_k2p_poe` `41.33%`).
+- [ ] **Standalone Post-Readiness (`direct_post`, `42.46%`) Internal Ablations** (if `post` / stop-odds readiness is retained as a core component in the paper):
+  - `direct_post` without EviSD pre-distillation (`algorithm.evisd.enable=False`, pure GRPO + post-readiness).
+  - `post_readiness.enable_k1=False` on `direct_post` (isolating Turn 1 vs. Turn >= 2 readiness contribution, especially on MuSiQue `18.58%`).
+  - `beta_post` sensitivity (`0.5` / `1.0` / `2.0`) or `group_zscore_mult` vs. uncentered delta.
+- [ ] **Complete Step-100 / Step-200 Native Eval for Baselines**:
+  - Merge & evaluate `direct_orig{100,200}` and `direct_frontier{100,200}` (if step-progression curves are needed in the paper; note that FSDP checkpoints for `orig`/`frontier` require re-run only if step-100/200 curves are plotted, since step-300 merged HF models are archived).
+
+---
+
+## 9. Operational Notes & Troubleshooting
 
 1. **Localhost Proxy Bypass**: Compute nodes with Clash/HTTP proxies MUST export `NO_PROXY=127.0.0.1,localhost` (already set inside our launch scripts) so trainer/vLLM calls to `http://127.0.0.1:8014/retrieve` or `:8015/retrieve` never route through a proxy. On Inspire, `qzcli` also requires `.sii.edu.cn` in `NO_PROXY`.
 2. **Offline Compute Nodes**: Compute nodes typically have no outbound internet; all launch scripts enforce `HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 WANDB_MODE=offline`. Ensure all 5 assets in Section 3 are downloaded on a login/internet-enabled node first.

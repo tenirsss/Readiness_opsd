@@ -5,7 +5,8 @@
 #
 # Variants:
 #   orig | frontier | post | frontier_post | frontier_v25_post |
-#   frontier_hcr | frontier_poe | frontier_regime_post |
+#   frontier_hcr | frontier_poe | frontier_cf_poe | frontier_cf_traj_poe |
+#   frontier_cf_k2p_poe | frontier_cf_signed_act_k2p | frontier_regime_post |
 #   frontier_v3_unified_additive | grpo_regime_post | grpo_base
 set -euo pipefail
 
@@ -124,6 +125,36 @@ case "$variant" in
         frontier=True; post=True
         extra_overrides+=(post_readiness.mode=poe_log_ratio
                           post_readiness.beta_post=0.8)
+        ;;
+    frontier_cf_poe)
+        frontier=True; post=True
+        extra_overrides+=(post_readiness.mode=cf_attr_poe
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
+    frontier_cf_traj_poe)
+        frontier=True; post=True
+        extra_overrides+=(post_readiness.mode=cf_attr_traj_poe
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
+    frontier_cf_k2p_poe)
+        frontier=True; post=True
+        extra_overrides+=(post_readiness.mode=cf_attr_poe
+                          post_readiness.enable_k1=False
+                          post_readiness.dedup_doc_u=True
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
+    frontier_cf_signed_act_k2p)
+        frontier=True; post=True
+        extra_overrides+=(post_readiness.mode=cf_attr_poe
+                          post_readiness.enable_k1=False
+                          post_readiness.dedup_doc_u=True
+                          post_readiness.cf_direct_action=True
+                          post_readiness.cf_sign_by_adv=True
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
         ;;
     frontier_regime_post)
         frontier=True; post=True

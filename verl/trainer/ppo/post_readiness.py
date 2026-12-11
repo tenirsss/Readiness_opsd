@@ -12,8 +12,10 @@ import torch
 from verl.trainer.ppo.evisd_utils import CENTERED_PRE_MODE, HCR_PRE_MODE
 
 DEFAULT_SHELL = "<think>\n\n</think>\n<"
+DIRECT_ACT_SHELL = "<think>\n\n</think>\n"
 SEARCH_MARKER = re.compile(r"</?search(?=[>\s]|$)", re.I)
 SEARCH = re.compile(r"<search>(.*?)</search>", re.I | re.S)
+ACTION_SPAN = re.compile(r"<(search|answer)>.*?</\1>", re.I | re.S)
 STRUCTURE = re.compile(r"</?(?:think|search|answer|documents|information)>", re.I)
 THINK = re.compile(r"<think>.*?</think>", re.I | re.S)
 OBSERVATION = re.compile(r"<(documents|information)>(.*?)</\1>", re.I | re.S)
@@ -23,6 +25,9 @@ REGIME_MODE = "regime_aware_additive"
 LEGACY_MODE = "group_zscore_mult"
 HCR_POST_MODE = "hcr_turn_reweight"
 POE_MODE = "poe_log_ratio"
+CF_ATTR_POE_MODE = "cf_attr_poe"
+CF_ATTR_TRAJ_POE_MODE = "cf_attr_traj_poe"
+CF_ATTR_POE_MODES = {CF_ATTR_POE_MODE, CF_ATTR_TRAJ_POE_MODE}
 ADDITIVE_MODES = {ADDITIVE_MODE, REGIME_MODE}
 
 
@@ -40,8 +45,8 @@ def post_enabled(config):
     mode = readiness_mode(post)
     if mode == HCR_POST_MODE:
         weight = post.get("eta_post", 0.5)
-    elif mode == POE_MODE:
-        weight = post.get("beta_post", 0.8)
+    elif mode in {POE_MODE, *CF_ATTR_POE_MODES}:
+        weight = post.get("beta_post", 0.45 if mode in CF_ATTR_POE_MODES else 0.8)
     elif mode in ADDITIVE_MODES:
         weight = post.get("alpha", .15)
     else:
@@ -68,9 +73,22 @@ def teacher_enabled(config):
 def validate_post_config(config):
     post = config.get("post_readiness", {})
     mode = readiness_mode(post)
-    if post.get("enable", False) and mode not in {LEGACY_MODE, HCR_POST_MODE, POE_MODE, *ADDITIVE_MODES}:
+    if post.get("enable", False) and mode not in {LEGACY_MODE, HCR_POST_MODE, POE_MODE, *CF_ATTR_POE_MODES, *ADDITIVE_MODES}:
         raise ValueError(f"Unknown post_readiness mode: {mode}")
     if not post_enabled(config):
+        return
+    if mode in CF_ATTR_POE_MODES:
+        if config.algorithm.adv_estimator != "grpo":
+            raise ValueError(f"{mode} requires GRPO")
+        beta = float(post.get("beta_post", 0.45))
+        clip = float(post.get("clip_post", 3.0))
+        if not (math.isfinite(beta) and beta >= 0.0 and math.isfinite(clip) and clip > 0.0):
+            raise ValueError(f"{mode} requires finite beta_post >= 0 and clip_post > 0")
+        lam = pre_weight(config) if teacher_enabled(config) else float(post.get("lambda_post", 0.2))
+        if not (math.isfinite(lam) and 0.0 <= abs(lam) < 1.0):
+            raise ValueError(f"{mode} requires finite |lambda| < 1")
+        if config.env.env_name != "search":
+            raise ValueError(f"{mode} requires the Search environment")
         return
     if mode == POE_MODE:
         if config.algorithm.adv_estimator != "grpo":
@@ -813,4 +831,500 @@ def compute_poe_log_odds(traces, scores, shape, beta_post):
         "poe_beta_post": float(beta_post),
     }
     stats.update({f"avg_turns/{source}": mean(vals) for source, vals in sources.items()})
+    return log_odds, {f"post_readiness/{k}": v for k, v in stats.items()}
+
+
+@dataclass
+class CounterfactualPair:
+    uid: str
+    source: str
+    search_k: int
+    search_rows: list[int]
+    search_columns: list[int]
+    next_row: int
+    ablated_prompt_ids: list[int]
+    traj_uid: str = ""
+    obs_key: str = ""
+    factual_prompt_ids: list[int] | None = None
+    direct_action_ids: list[int] | None = None
+
+
+def _ablate_last_observation(prompt_text: str) -> str | None:
+    """Replace the most recent <documents>...</documents> (or <information>) block with empty tags."""
+    matches = list(OBSERVATION.finditer(prompt_text))
+    if not matches:
+        return None
+    last = matches[-1]
+    tag = last.group(1)
+    if not last.group(2).strip():
+        return None
+    return prompt_text[:last.start()] + f"<{tag}></{tag}>" + prompt_text[last.end():]
+
+
+def prepare_counterfactual_pairs(
+    batch,
+    tokenizer,
+    enable_k1: bool = True,
+    direct_action: bool = False,
+):
+    """Identify valid (search turn k -> immediate next turn k+1) pairs and ablate o_k from turn k+1.
+
+    When direct_action=True, turn k+1's <think>...</think> reasoning is replaced with an empty shell
+    (`<think>\n\n</think>\n`) and only the pure `<search>...</search>` or `<answer>...</answer>` span
+    is extracted for factual vs counterfactual scoring (eliminating both think d-separation and
+    think-copying novelty hacking).
+    """
+    rows = batch.non_tensor_batch
+    tensors = batch.batch
+    responses = tensors["responses"].detach().cpu()
+    masks = tensors["response_mask"].detach().cpu().bool()
+    input_ids = tensors["input_ids"].detach().cpu()
+    prompt_width = input_ids.shape[1] - responses.shape[1]
+    prompt_mask = tensors["attention_mask"][:, :prompt_width].detach().cpu().bool()
+
+    groups = defaultdict(lambda: defaultdict(list))
+    for i, (tuid, step) in enumerate(zip(rows["traj_uid"], rows["turn_step"], strict=True)):
+        groups[tuid][int(step)].append(i)
+
+    capacity = len(responses)
+    flags = rows.get("is_action_valid", [True] * capacity)
+    feedback = rows.get("search_feedback", [""] * capacity)
+    sources = rows.get("data_source", ["unknown"] * capacity)
+
+    pairs: list[CounterfactualPair] = []
+    attempted_turns = 0
+    source_attempts = defaultdict(list)
+
+    for tuid, history in groups.items():
+        first_row = history[min(history)][0]
+        uid = str(rows["uid"][first_row])
+        traj_uid = str(tuid)
+        source = str(sources[first_row])
+        sorted_steps = sorted(history.items())
+        traj_attempts = 0
+        search_k = 0
+        for step, copies in sorted_steps:
+            i = copies[0]
+            col = masks[i].nonzero(as_tuple=True)[0].tolist()
+            if not col:
+                continue
+            raw = responses[i, col].tolist()
+            text = _decode(tokenizer, raw)
+            if not SEARCH_MARKER.search(text):
+                continue
+            traj_attempts += 1
+            if enable_k1 or traj_attempts >= 2:
+                attempted_turns += 1
+
+            match = SEARCH.search(text)
+            obs = feedback[i]
+            obs_match = OBSERVATION.fullmatch(obs.strip()) if isinstance(obs, str) else None
+            if (not flags[i] or not match or len(SEARCH_MARKER.findall(text)) != 2
+                    or not obs_match or not obs_match[2].strip()):
+                continue
+            query = match[1]
+            before = THINK.sub("", text[:match.start()])
+            if (not query.strip() or STRUCTURE.search(query) or STRUCTURE.search(before)
+                    or STRUCTURE.search(text[match.end():])):
+                continue
+            lo = match.start(1) + len(query) - len(query.lstrip())
+            hi = match.start(1) + len(query.rstrip())
+            columns = _query_span(tokenizer, raw, col, text, lo, hi)
+            if not columns:
+                continue
+
+            search_k += 1
+            if not enable_k1 and search_k == 1:
+                continue
+            next_copies = history.get(step + 1)
+            if not next_copies:
+                continue
+            next_row = next_copies[0]
+            if not masks[next_row].any():
+                continue
+
+            valid_prompt_ids = input_ids[next_row, :prompt_width][prompt_mask[next_row]]
+            if len(valid_prompt_ids) == 0:
+                continue
+            prompt_text = tokenizer.decode(valid_prompt_ids.tolist(), skip_special_tokens=False)
+            ablated_text = _ablate_last_observation(prompt_text)
+            if ablated_text is None:
+                continue
+            factual_ids = None
+            direct_action_ids = None
+            if direct_action:
+                next_cols = masks[next_row].nonzero(as_tuple=True)[0].tolist()
+                if not next_cols:
+                    continue
+                next_text = _decode(tokenizer, responses[next_row, next_cols].tolist())
+                act_matches = list(ACTION_SPAN.finditer(next_text))
+                if len(act_matches) != 1:
+                    continue
+                action_text = act_matches[0].group(0)
+                direct_action_ids = tokenizer.encode(action_text, add_special_tokens=False)
+                if not direct_action_ids or len(direct_action_ids) > responses.shape[1]:
+                    continue
+                factual_ids = tokenizer.encode(prompt_text + DIRECT_ACT_SHELL, add_special_tokens=False)
+                ablated_ids = tokenizer.encode(ablated_text + DIRECT_ACT_SHELL, add_special_tokens=False)
+                if not factual_ids or not ablated_ids:
+                    continue
+                if len(factual_ids) > prompt_width:
+                    factual_ids = factual_ids[-prompt_width:]
+                if len(ablated_ids) > prompt_width:
+                    ablated_ids = ablated_ids[-prompt_width:]
+            else:
+                ablated_ids = tokenizer.encode(ablated_text, add_special_tokens=False)
+                if not ablated_ids:
+                    continue
+                if len(ablated_ids) > prompt_width:
+                    ablated_ids = ablated_ids[-prompt_width:]
+            obs_key = " ".join(obs_match[2].split())
+            pairs.append(
+                CounterfactualPair(
+                    uid=uid,
+                    source=source,
+                    search_k=search_k,
+                    search_rows=list(copies),
+                    search_columns=columns,
+                    next_row=next_row,
+                    ablated_prompt_ids=ablated_ids,
+                    traj_uid=traj_uid,
+                    obs_key=obs_key,
+                    factual_prompt_ids=factual_ids,
+                    direct_action_ids=direct_action_ids,
+                )
+            )
+        source_attempts[source].append(traj_attempts)
+
+    return pairs, attempted_turns, source_attempts
+
+
+def build_counterfactual_batch(
+    batch,
+    pairs: list[CounterfactualPair],
+    tokenizer,
+    direct_action: bool = False,
+):
+    """Pack counterfactual (and factual, when direct_action=True) rows for actor log-prob scoring."""
+    from verl import DataProto
+    from verl.utils.model import compute_position_id_with_mask
+
+    if not pairs:
+        return None
+
+    tensors = batch.batch
+    responses = tensors["responses"]
+    orig_attn = tensors["attention_mask"]
+    response_length = responses.size(1)
+    prompt_width = tensors["input_ids"].size(1) - response_length
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+
+    cf_input_ids = []
+    cf_attention_mask = []
+    cf_position_ids = []
+    cf_responses = []
+
+    def _append_row(prompt_token_ids: list[int], resp_ids: torch.Tensor, resp_mask: torch.Tensor):
+        p_ids = torch.tensor(prompt_token_ids, dtype=torch.long)
+        actual_len = p_ids.numel()
+        pad_len = prompt_width - actual_len
+        if pad_len > 0:
+            p_ids = torch.cat([torch.full((pad_len,), pad_id, dtype=torch.long), p_ids])
+            p_mask = torch.cat([torch.zeros(pad_len, dtype=torch.long), torch.ones(actual_len, dtype=torch.long)])
+        else:
+            p_mask = torch.ones(actual_len, dtype=torch.long)
+        full_ids = torch.cat([p_ids, resp_ids])
+        full_mask = torch.cat([p_mask, resp_mask])
+        pos_ids = compute_position_id_with_mask(full_mask.unsqueeze(0))[0]
+        cf_input_ids.append(full_ids)
+        cf_attention_mask.append(full_mask)
+        cf_position_ids.append(pos_ids)
+        cf_responses.append(resp_ids)
+
+    for pair in pairs:
+        if direct_action:
+            if pair.factual_prompt_ids is None or pair.direct_action_ids is None:
+                raise ValueError("direct_action=True requires factual_prompt_ids and direct_action_ids on every pair")
+            act_ids = torch.tensor(pair.direct_action_ids, dtype=torch.long)
+            act_len = act_ids.numel()
+            r_pad = response_length - act_len
+            if r_pad > 0:
+                resp_ids = torch.cat([act_ids, torch.full((r_pad,), pad_id, dtype=torch.long)])
+                resp_mask = torch.cat([torch.ones(act_len, dtype=torch.long), torch.zeros(r_pad, dtype=torch.long)])
+            else:
+                resp_ids = act_ids[:response_length]
+                resp_mask = torch.ones(response_length, dtype=torch.long)
+            # Row 2*idx: factual direct-action; Row 2*idx + 1: counterfactual direct-action
+            _append_row(pair.factual_prompt_ids, resp_ids, resp_mask)
+            _append_row(pair.ablated_prompt_ids, resp_ids, resp_mask)
+        else:
+            resp_ids = responses[pair.next_row].detach().cpu()
+            resp_mask = orig_attn[pair.next_row, -response_length:].detach().cpu().to(dtype=torch.long)
+            _append_row(pair.ablated_prompt_ids, resp_ids, resp_mask)
+
+    return DataProto.from_dict(
+        tensors={
+            "input_ids": torch.stack(cf_input_ids),
+            "attention_mask": torch.stack(cf_attention_mask),
+            "position_ids": torch.stack(cf_position_ids),
+            "responses": torch.stack(cf_responses),
+        }
+    )
+
+
+def compute_cf_attr_log_odds(
+    batch,
+    pairs: list[CounterfactualPair],
+    cf_log_probs: torch.Tensor | None,
+    attempted_turns: int,
+    source_attempts: dict[str, list[int]],
+    beta_post: float,
+    clip_post: float = 3.0,
+    enable_k1: bool = True,
+    dedup_doc_u: bool = False,
+    direct_action: bool = False,
+):
+    """Compute step-aligned ex-post counterfactual tool attribution log-odds:
+        U_{i,k} = mean_{t} (log pi(target_t | h_{k+1}) - log pi(target_t | h_{k+1}^{without o_k}))
+        where target is full y_{k+1} (direct_action=False) or pure <search>/<answer> action after empty
+        think shell (direct_action=True).
+        If dedup_doc_u=True, raw U_{i,k} values sharing the exact same retrieved document o_k within (uid, k)
+        are averaged first to eliminate downstream sampling variance between identical retrievals.
+        I_post[i,k] = beta_post * clip((U_eff_{i,k} - mean_{uid,k}(U_eff)) / (sigma_k + eps), -clip_post, clip_post)
+    """
+    shape = batch.batch["response_mask"].shape
+    log_odds = torch.zeros(shape, dtype=torch.float32)
+
+    expected_rows = (2 * len(pairs)) if direct_action else len(pairs)
+    if pairs and (cf_log_probs is None or len(cf_log_probs) != expected_rows):
+        raise ValueError(
+            f"Counterfactual log-prob count ({0 if cf_log_probs is None else len(cf_log_probs)}) "
+            f"differs from expected row count ({expected_rows})"
+        )
+
+    old_lp = batch.batch["old_log_probs"].detach().cpu().float()
+    resp_mask = batch.batch["response_mask"].detach().cpu().bool()
+    cf_lp = cf_log_probs.detach().cpu().float() if cf_log_probs is not None else None
+
+    raw_grouped = defaultdict(list)
+    raw_all_utils = []
+    lengths = []
+    direct_act_lens = []
+
+    for idx, pair in enumerate(pairs):
+        if not enable_k1 and pair.search_k == 1:
+            continue
+        if direct_action:
+            if not pair.direct_action_ids:
+                continue
+            act_len = min(len(pair.direct_action_ids), shape[1])
+            if act_len <= 0:
+                continue
+            diff = cf_lp[2 * idx, :act_len] - cf_lp[2 * idx + 1, :act_len]
+            direct_act_lens.append(act_len)
+        else:
+            m = resp_mask[pair.next_row]
+            if not m.any():
+                continue
+            diff = old_lp[pair.next_row][m] - cf_lp[idx][m]
+        if not torch.isfinite(diff).all():
+            continue
+        u = float(diff.mean().item())
+        raw_all_utils.append(u)
+        lengths.append(len(pair.search_columns))
+        raw_grouped[(pair.uid, pair.search_k)].append((pair, u))
+
+    # Optional same-document pooling within each (uid, k) group to remove downstream sampling noise
+    grouped = {}
+    step_utils = defaultdict(list)
+    all_utils = []
+    same_doc_groups = 0
+    contrast_groups = 0
+    multi_item_groups = 0
+    for key, items in raw_grouped.items():
+        _, k = key
+        if dedup_doc_u and len(items) >= 2:
+            doc_buckets = defaultdict(list)
+            for idx_item, (pair, u) in enumerate(items):
+                dkey = pair.obs_key if pair.obs_key else f"__unique_{idx_item}"
+                doc_buckets[dkey].append(u)
+            doc_means = {dk: float(np.mean(vs)) for dk, vs in doc_buckets.items()}
+            pooled_items = []
+            for idx_item, (pair, _) in enumerate(items):
+                dkey = pair.obs_key if pair.obs_key else f"__unique_{idx_item}"
+                u_eff = doc_means[dkey]
+                pooled_items.append((pair, u_eff))
+                step_utils[k].append(u_eff)
+                all_utils.append(u_eff)
+            grouped[key] = pooled_items
+            multi_item_groups += 1
+            if len(doc_buckets) == 1:
+                same_doc_groups += 1
+            else:
+                contrast_groups += 1
+        else:
+            grouped[key] = items
+            if len(items) >= 2:
+                multi_item_groups += 1
+                contrast_groups += 1
+            for _, u in items:
+                step_utils[k].append(u)
+                all_utils.append(u)
+
+    global_std = float(np.std(all_utils)) if len(all_utils) >= 2 else 1.0
+    if not math.isfinite(global_std) or global_std <= GROUP_EPS:
+        global_std = 1.0
+    step_sigma = {}
+    for k, vals in step_utils.items():
+        sd = float(np.std(vals)) if len(vals) >= 2 else global_std
+        step_sigma[k] = sd if (math.isfinite(sd) and sd > GROUP_EPS) else global_std
+
+    z_abs_all = []
+    i_abs_all = []
+    i_abs_by_k = defaultdict(list)
+    active_groups = 0
+    for (_, k), items in grouped.items():
+        if len(items) < 2:
+            continue
+        active_groups += 1
+        vals = np.array([u for _, u in items], dtype=np.float64)
+        z = np.clip((vals - vals.mean()) / (step_sigma[k] + GROUP_EPS), -float(clip_post), float(clip_post))
+        mods = float(beta_post) * z
+        for (pair, _), zv, iv in zip(items, z, mods, strict=True):
+            z_abs_all.append(abs(float(zv)))
+            i_abs_all.append(abs(float(iv)))
+            i_abs_by_k[k].append(abs(float(iv)))
+            for row in pair.search_rows:
+                log_odds[row, pair.search_columns] = float(iv)
+
+    def mean(xs):
+        return float(np.mean(xs)) if len(xs) else 0.0
+
+    all_attempts = [c for xs in source_attempts.values() for c in xs]
+    stats = {
+        "valid_turn_ratio": len(raw_all_utils) / max(attempted_turns, 1),
+        "valid_turns": float(len(raw_all_utils)),
+        "attempted_turns": float(attempted_turns),
+        "avg_turns": mean(all_attempts),
+        "search_token_len_mean": mean(lengths),
+        "cf_u_mean": mean(all_utils),
+        "cf_u_std": float(np.std(all_utils)) if all_utils else 0.0,
+        "cf_u_k1_mean": mean(step_utils.get(1, [])),
+        "cf_u_k2_mean": mean(step_utils.get(2, [])),
+        "cf_u_k3_mean": mean(step_utils.get(3, [])),
+        "cf_sigma_k1": float(step_sigma.get(1, 0.0)),
+        "cf_sigma_k2": float(step_sigma.get(2, 0.0)),
+        "cf_z_abs_mean": mean(z_abs_all),
+        "cf_i_post_abs_mean": mean(i_abs_all),
+        "cf_i_post_k1_abs_mean": mean(i_abs_by_k.get(1, [])),
+        "cf_i_post_k2_abs_mean": mean(i_abs_by_k.get(2, [])),
+        "cf_i_post_k3_abs_mean": mean(i_abs_by_k.get(3, [])),
+        "cf_active_group_ratio": active_groups / max(len(grouped), 1),
+        "cf_dedup_same_doc_group_ratio": same_doc_groups / max(multi_item_groups, 1),
+        "cf_dedup_contrast_group_ratio": contrast_groups / max(multi_item_groups, 1),
+        "cf_direct_action_len_mean": mean(direct_act_lens),
+        "cf_beta_post": float(beta_post),
+    }
+    stats.update({f"avg_turns/{source}": mean(vals) for source, vals in source_attempts.items()})
+    return log_odds, {f"post_readiness/{k}": v for k, v in stats.items()}
+
+
+def compute_cf_attr_traj_log_odds(
+    batch,
+    pairs: list[CounterfactualPair],
+    cf_log_probs: torch.Tensor | None,
+    attempted_turns: int,
+    source_attempts: dict[str, list[int]],
+    beta_post: float,
+    clip_post: float = 3.0,
+):
+    """Compute within-trajectory relative ex-post counterfactual attribution log-odds:
+        U_{i,k} = mean_{t in y_{k+1}} (log pi(y_{k+1,t} | h_{k+1}) - log pi(y_{k+1,t} | h_{k+1}^{without o_k}))
+        For multi-search trajectories (K_i >= 2):
+            U_tilde_{i,k} = U_{i,k} - mean_{j=1..K_i}(U_{i,j})
+            I_post[i,k] = beta_post * clip(U_tilde_{i,k} / (sigma_within + eps), -clip_post, clip_post)
+        Single-search trajectories (K_i == 1) strictly receive 0.0 (zero cross-trajectory / turn-count bias).
+    """
+    shape = batch.batch["response_mask"].shape
+    log_odds = torch.zeros(shape, dtype=torch.float32)
+
+    if pairs and (cf_log_probs is None or len(cf_log_probs) != len(pairs)):
+        raise ValueError("Counterfactual log-prob count differs from prepared counterfactual pair count")
+
+    old_lp = batch.batch["old_log_probs"].detach().cpu().float()
+    resp_mask = batch.batch["response_mask"].detach().cpu().bool()
+    cf_lp = cf_log_probs.detach().cpu().float() if cf_log_probs is not None else None
+
+    step_utils = defaultdict(list)
+    all_utils = []
+    by_traj = defaultdict(list)
+    lengths = []
+
+    for idx, pair in enumerate(pairs):
+        m = resp_mask[pair.next_row]
+        if not m.any():
+            continue
+        diff = old_lp[pair.next_row][m] - cf_lp[idx][m]
+        if not torch.isfinite(diff).all():
+            continue
+        u = float(diff.mean().item())
+        step_utils[pair.search_k].append(u)
+        all_utils.append(u)
+        lengths.append(len(pair.search_columns))
+        by_traj[pair.traj_uid].append((pair, u))
+
+    centered_trajs = []
+    all_tildes = []
+    single_turn_trajs = 0
+    for items in by_traj.values():
+        if len(items) < 2:
+            single_turn_trajs += 1
+            continue
+        vals = np.array([u for _, u in items], dtype=np.float64)
+        tildes = vals - vals.mean()
+        centered_trajs.append((items, tildes))
+        all_tildes.extend(tildes.tolist())
+
+    sigma_within = float(np.std(all_tildes)) if len(all_tildes) >= 2 else 1.0
+    if not math.isfinite(sigma_within) or sigma_within <= GROUP_EPS:
+        sigma_within = 1.0
+
+    z_abs_all = []
+    i_abs_all = []
+    i_abs_by_k = defaultdict(list)
+    for items, tildes in centered_trajs:
+        z = np.clip(tildes / (sigma_within + GROUP_EPS), -float(clip_post), float(clip_post))
+        mods = float(beta_post) * z
+        for (pair, _), zv, iv in zip(items, z, mods, strict=True):
+            z_abs_all.append(abs(float(zv)))
+            i_abs_all.append(abs(float(iv)))
+            i_abs_by_k[pair.search_k].append(abs(float(iv)))
+            for row in pair.search_rows:
+                log_odds[row, pair.search_columns] = float(iv)
+
+    def mean(xs):
+        return float(np.mean(xs)) if len(xs) else 0.0
+
+    all_attempts = [c for xs in source_attempts.values() for c in xs]
+    total_trajs = max(len(by_traj), 1)
+    stats = {
+        "valid_turn_ratio": len(all_utils) / max(attempted_turns, 1),
+        "valid_turns": float(len(all_utils)),
+        "attempted_turns": float(attempted_turns),
+        "avg_turns": mean(all_attempts),
+        "search_token_len_mean": mean(lengths),
+        "cf_u_mean": mean(all_utils),
+        "cf_u_std": float(np.std(all_utils)) if all_utils else 0.0,
+        "cf_u_k1_mean": mean(step_utils.get(1, [])),
+        "cf_u_k2_mean": mean(step_utils.get(2, [])),
+        "cf_sigma_within": float(sigma_within),
+        "cf_z_abs_mean": mean(z_abs_all),
+        "cf_i_post_abs_mean": mean(i_abs_all),
+        "cf_i_post_k1_abs_mean": mean(i_abs_by_k.get(1, [])),
+        "cf_i_post_k2_abs_mean": mean(i_abs_by_k.get(2, [])),
+        "cf_active_traj_ratio": len(centered_trajs) / total_trajs,
+        "cf_single_turn_traj_ratio": single_turn_trajs / total_trajs,
+        "cf_beta_post": float(beta_post),
+    }
+    stats.update({f"avg_turns/{source}": mean(vals) for source, vals in source_attempts.items()})
     return log_odds, {f"post_readiness/{k}": v for k, v in stats.items()}

@@ -293,6 +293,9 @@ post_readiness:
   token_scope: turn_full
   zero_group_mode: keep
   enable_k1: True
+  dedup_doc_u: False
+  cf_direct_action: False
+  cf_sign_by_adv: False
   k2p_neg_deadzone: 0.0
   group_gate_mode: all
   lambda_post: 0.2

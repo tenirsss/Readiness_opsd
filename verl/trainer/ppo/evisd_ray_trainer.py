@@ -43,6 +43,9 @@ from verl.trainer.ppo.teacher_privilege import (
 from verl.trainer.ppo.post_readiness import (
     ADDITIVE_MODE,
     ADDITIVE_MODES,
+    CF_ATTR_POE_MODE,
+    CF_ATTR_POE_MODES,
+    CF_ATTR_TRAJ_POE_MODE,
     HCR_POST_MODE,
     POE_MODE,
     REGIME_MODE,
@@ -50,14 +53,18 @@ from verl.trainer.ppo.post_readiness import (
     apply_additive_bonus,
     apply_hcr_post_reweight,
     apply_post_readiness,
+    build_counterfactual_batch,
     build_ref_batch,
     compute_additive_bonus,
+    compute_cf_attr_log_odds,
+    compute_cf_attr_traj_log_odds,
     compute_hcr_turn_weights,
     compute_modulation,
     compute_poe_log_odds,
     compute_regime_bonus,
     post_enabled,
     pre_weight,
+    prepare_counterfactual_pairs,
     prepare_traces,
     readiness_mode,
     regime_group_gate_and_metrics,
@@ -85,6 +92,41 @@ class EviSDRayTrainer(RayPPOTrainer):
     def _compute_post_readiness(self, batch):
         post = self.config.post_readiness
         mode = readiness_mode(post)
+        if mode in CF_ATTR_POE_MODES:
+            enable_k1 = True if mode == CF_ATTR_TRAJ_POE_MODE else bool(post.get("enable_k1", True))
+            dedup_doc_u = bool(post.get("dedup_doc_u", False))
+            direct_action = False if mode == CF_ATTR_TRAJ_POE_MODE else bool(post.get("cf_direct_action", False))
+            pairs, attempted_turns, source_attempts = prepare_counterfactual_pairs(
+                batch, self.tokenizer, enable_k1=enable_k1, direct_action=direct_action,
+            )
+            cf_batch = build_counterfactual_batch(batch, pairs, self.tokenizer, direct_action=direct_action)
+            cf_lp = None
+            if cf_batch is not None:
+                padded, pad_size = pad_dataproto_to_divisor(cf_batch, self.actor_rollout_wg.world_size)
+                cf_out = unpad_dataproto(self.actor_rollout_wg.compute_log_prob(padded), pad_size)
+                cf_lp = cf_out.batch["old_log_probs"]
+            if mode == CF_ATTR_TRAJ_POE_MODE:
+                return compute_cf_attr_traj_log_odds(
+                    batch,
+                    pairs,
+                    cf_lp,
+                    attempted_turns,
+                    source_attempts,
+                    float(post.get("beta_post", 0.45)),
+                    float(post.get("clip_post", 3.0)),
+                )
+            return compute_cf_attr_log_odds(
+                batch,
+                pairs,
+                cf_lp,
+                attempted_turns,
+                source_attempts,
+                float(post.get("beta_post", 0.45)),
+                float(post.get("clip_post", 3.0)),
+                enable_k1=enable_k1,
+                dedup_doc_u=dedup_doc_u,
+                direct_action=direct_action,
+            )
         max_context = self.config.data.max_prompt_length + self.config.data.max_response_length
         traces, pair = prepare_traces(
             batch, self.tokenizer, post.empty_think_shell, max_context,
@@ -176,32 +218,42 @@ class EviSDRayTrainer(RayPPOTrainer):
         post_mode = readiness_mode(self.config.get("post_readiness", {}))
         if use_post:
             post = self.config.post_readiness
-            _, search_id, answer_id = action_boundary(self.tokenizer, post.empty_think_shell)
-            if post_mode == POE_MODE:
+            if post_mode in CF_ATTR_POE_MODES:
                 evisd_c = self.config.algorithm.get("evisd", {})
                 print(f"[post_readiness] mode={post_mode} lambda={pre_weight(self.config) if use_teacher else post.lambda_post} "
                       f"beta_pre={evisd_c.get('beta', 5.0)} beta_post={post.beta_post} "
-                      f"teacher={use_teacher} search_id={search_id} answer_id={answer_id}")
-            elif post_mode == HCR_POST_MODE:
-                evisd_c = self.config.algorithm.get("evisd", {})
-                print(f"[post_readiness] mode={post_mode} eta_post={post.get('eta_post', 0.5)} "
-                      f"clip_post={post.get('clip_post', 3.0)} pre_mode={evisd_c.get('pre_injection_mode')} "
-                      f"eta_pre={evisd_c.get('hcr_eta_pre', 0.25)} clip_pre={evisd_c.get('hcr_clip_pre', 2.0)} "
-                      f"teacher={use_teacher} search_id={search_id} answer_id={answer_id}")
-            elif post_mode == REGIME_MODE:
-                print(f"[post_readiness] mode={post_mode} alpha={post.alpha} tau_turn1={post.tau_turn1} "
-                      f"tau_turn2plus={post.tau_turn2plus} enable_k1={post.get('enable_k1', True)} "
-                      f"k2p_neg_deadzone={post.get('k2p_neg_deadzone', 0.0)} "
-                      f"group_gate_mode={post.get('group_gate_mode', 'all')} "
-                      f"scope={post.token_scope} teacher={use_teacher} "
-                      f"search_id={search_id} answer_id={answer_id}")
-            elif post_mode == ADDITIVE_MODE:
-                print(f"[readiness] alpha={post.alpha} tau={post.tau} scope={post.token_scope} "
-                      f"norm={post.norm_mode} zero_group={post.zero_group_mode} teacher={use_teacher} "
-                      f"search_id={search_id} answer_id={answer_id}")
+                      f"clip_post={post.get('clip_post', 3.0)} enable_k1={post.get('enable_k1', True)} "
+                      f"dedup_doc_u={post.get('dedup_doc_u', False)} "
+                      f"cf_direct_action={post.get('cf_direct_action', False)} "
+                      f"cf_sign_by_adv={post.get('cf_sign_by_adv', False)} "
+                      f"teacher={use_teacher} (actor self-interventional)")
             else:
-                print(f"[post_readiness] lambda_pre={pre_weight(self.config)} lambda_post={post.lambda_post} "
-                      f"beta_post={post.beta_post} search_id={search_id} answer_id={answer_id}")
+                _, search_id, answer_id = action_boundary(self.tokenizer, post.empty_think_shell)
+                if post_mode == POE_MODE:
+                    evisd_c = self.config.algorithm.get("evisd", {})
+                    print(f"[post_readiness] mode={post_mode} lambda={pre_weight(self.config) if use_teacher else post.lambda_post} "
+                          f"beta_pre={evisd_c.get('beta', 5.0)} beta_post={post.beta_post} "
+                          f"teacher={use_teacher} search_id={search_id} answer_id={answer_id}")
+                elif post_mode == HCR_POST_MODE:
+                    evisd_c = self.config.algorithm.get("evisd", {})
+                    print(f"[post_readiness] mode={post_mode} eta_post={post.get('eta_post', 0.5)} "
+                          f"clip_post={post.get('clip_post', 3.0)} pre_mode={evisd_c.get('pre_injection_mode')} "
+                          f"eta_pre={evisd_c.get('hcr_eta_pre', 0.25)} clip_pre={evisd_c.get('hcr_clip_pre', 2.0)} "
+                          f"teacher={use_teacher} search_id={search_id} answer_id={answer_id}")
+                elif post_mode == REGIME_MODE:
+                    print(f"[post_readiness] mode={post_mode} alpha={post.alpha} tau_turn1={post.tau_turn1} "
+                          f"tau_turn2plus={post.tau_turn2plus} enable_k1={post.get('enable_k1', True)} "
+                          f"k2p_neg_deadzone={post.get('k2p_neg_deadzone', 0.0)} "
+                          f"group_gate_mode={post.get('group_gate_mode', 'all')} "
+                          f"scope={post.token_scope} teacher={use_teacher} "
+                          f"search_id={search_id} answer_id={answer_id}")
+                elif post_mode == ADDITIVE_MODE:
+                    print(f"[readiness] alpha={post.alpha} tau={post.tau} scope={post.token_scope} "
+                          f"norm={post.norm_mode} zero_group={post.zero_group_mode} teacher={use_teacher} "
+                          f"search_id={search_id} answer_id={answer_id}")
+                else:
+                    print(f"[post_readiness] lambda_pre={pre_weight(self.config)} lambda_post={post.lambda_post} "
+                          f"beta_post={post.beta_post} search_id={search_id} answer_id={answer_id}")
 
         logger = Tracking(
             project_name=self.config.trainer.project_name,
@@ -434,7 +486,12 @@ class EviSDRayTrainer(RayPPOTrainer):
                                 else:
                                     batch.batch["advantages"], evisd_metrics = hcr_result
                             else:
-                                poe_post_log_odds = post_modulation if (use_post and post_mode == POE_MODE) else None
+                                poe_post_log_odds = post_modulation if (use_post and post_mode in {POE_MODE, *CF_ATTR_POE_MODES}) else None
+                                sign_post_by_adv = bool(
+                                    use_post
+                                    and post_mode in CF_ATTR_POE_MODES
+                                    and self.config.post_readiness.get("cf_sign_by_adv", False)
+                                )
                                 modulation_result = apply_evisd_advantage_modulation(
                                     advantages=batch.batch["advantages"],
                                     student_log_probs=student_log_probs,
@@ -446,6 +503,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                                     return_intermediates=_save_case_study,
                                     search_score_policy=search_score_policy,
                                     post_log_odds=poe_post_log_odds,
+                                    sign_post_by_adv=sign_post_by_adv,
                                 )
                                 if _save_case_study:
                                     (
@@ -458,9 +516,12 @@ class EviSDRayTrainer(RayPPOTrainer):
                             metrics.update(evisd_metrics)
 
                         if use_post:
-                            if post_mode == POE_MODE:
+                            if post_mode in {POE_MODE, *CF_ATTR_POE_MODES}:
                                 if not (use_teacher and evisd_cfg.get("enable", False)):
-                                    poe_mod = float(self.config.post_readiness.lambda_post) * torch.tanh(post_modulation)
+                                    eff_post = post_modulation.to(device=base_advantages.device, dtype=base_advantages.dtype)
+                                    if post_mode in CF_ATTR_POE_MODES and self.config.post_readiness.get("cf_sign_by_adv", False):
+                                        eff_post = torch.sign(base_advantages) * eff_post
+                                    poe_mod = float(self.config.post_readiness.lambda_post) * torch.tanh(eff_post)
                                     batch.batch["advantages"] = apply_post_readiness(
                                         base_advantages, batch.batch["advantages"], poe_mod,
                                     )
