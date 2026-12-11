@@ -55,12 +55,13 @@ This repository extends [JiananXie/EviSD](https://github.com/JiananXie/EviSD) wi
 ## 2. Docker Image & Python Environments
 
 ### 2.1 Docker Image (Inspire Cluster)
-- **Image**: `docker.sii.shaipower.online/inspire-studio/csy-browse:2.0` (`image_type=SOURCE_PRIVATE`)
+- **Public Image (Recommended for `qzcli` submissions)**: Look up **`browse:1.0`** in Inspire's **Public Images (公开镜像)** list and submit with `--image-type SOURCE_PUBLIC` (using `SOURCE_PRIVATE` on a public image will fail registry authentication).
+  - *(Legacy note: internal baseline runs used private image `docker.sii.shaipower.online/inspire-studio/csy-browse:2.0` with `SOURCE_PRIVATE`; for `qzcli` / cross-account runs, use the public **`browse:1.0`** image instead.)*
 - **Host Driver / Compute Groups**:
   - Training (8×H100 80GB, 160 CPU, 1800 GiB RAM/SHM): `训练区-H100-cuda13.2版本-183核` (or `开发区-H100-cuda13.2版本-183核`)
   - Evaluation (4×H100 80GB, 80 CPU, 900 GiB RAM/SHM): `开发区-H100-cuda13.2版本-183核` (note: on Inspire, `训练区` restricts 4-GPU jobs to `low` priority, whereas `开发区` allows normal/high priority)
 
-> **Important Environment Note**: The base `/opt/conda` inside `csy-browse:2.0` provides Ubuntu + Python 3.12.8 + basic utilities, and does **not** pre-bundle `torch`, `vllm`, `ray`, `flash-attn`, or `faiss`. Always create (or mount) the two isolated Python environments below on persistent storage so the trainer/vLLM stack and the CPU FAISS retriever never conflict on `numpy` / `torch` / `transformers` versions.
+> **Important Environment Note**: If the container's base `/opt/conda` does **not** pre-bundle `torch`, `vllm`, `ray`, `flash-attn`, or `faiss`, create (or mount) the two isolated Python environments below on persistent storage so the trainer/vLLM stack and the CPU FAISS retriever never conflict on `numpy` / `torch` / `transformers` versions.
 
 ### 2.2 Environment A — Trainer & Evaluator (`.venv/evisd` or conda env)
 
@@ -259,18 +260,21 @@ $EVISD_OUTPUT_ROOT/training/direct_<variant>_Qwen2.5-3B-Instruct/checkpoints/glo
 ```
 
 ### 5.4 Inspire Cluster `qzcli` Submission Template (8×H100)
+> **Image Selection Tip**: When submitting via `qzcli`, look up the public image **`browse:1.0`** (公开镜像 `browse:1.0`) on Inspire to get its full registry URL, and pass `--image-type SOURCE_PUBLIC`.
+
 ```bash
 export NO_PROXY="${NO_PROXY:+$NO_PROXY,}.sii.edu.cn"
 export no_proxy="$NO_PROXY"
 
+# Replace <PUBLIC_BROWSE_1_0_IMAGE> with the full registry URL of Inspire public image `browse:1.0`
 qzcli create \
   --name "evisd-direct-frontier" \
   --workspace "分布式训练空间" \
   --project "<YOUR_PROJECT_ID>" \
   --compute-group "训练区-H100-cuda13.2版本-183核" \
   --spec "7166bd2e-6cbe-4bd9-be38-762d11003e7f" \
-  --image "docker.sii.shaipower.online/inspire-studio/csy-browse:2.0" \
-  --image-type "SOURCE_PRIVATE" \
+  --image "<PUBLIC_BROWSE_1_0_IMAGE>" \
+  --image-type "SOURCE_PUBLIC" \
   --instances 1 \
   --shm 1800 \
   --priority 4 \
@@ -356,8 +360,8 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
       2>&1 | tee outputs/direct_3b/evaluation/run_eval_frontier_cf_signed_act_k2p.log
     ```
 
-### 8.2 New Post (Counterfactual Attribution) Ablation TODOs
-- [ ] **Ablation 1 — Standalone New Post (`cf_signed_act_k2p`, without Dynamic Frontier)** *(completes the `2×2` factorial: `orig` / `frontier` / `cf_signed_act_k2p` / `frontier_cf_signed_act_k2p`)*:
+### 8.2 New Post (Counterfactual Attribution) Ablation TODO
+- [ ] **Standalone New Post (`cf_signed_act_k2p`, without Dynamic Frontier)** *(completes the `2×2` factorial for the new counterfactual post definition: `orig` / `frontier` / `cf_signed_act_k2p` / `frontier_cf_signed_act_k2p`)*:
     ```bash
     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
     EVISD_H8_PROFILE=80_fast \
@@ -366,21 +370,8 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
     bash scripts/repro/run_direct_3b.sh cf_signed_act_k2p --with-retrieval \
       2>&1 | tee outputs/direct_3b/run_direct_cf_signed_act_k2p.log
     ```
-- [ ] **Ablation 2 — Isolate `cf_direct_action` vs. `cf_sign_by_adv`** *(run if `frontier_cf_signed_act_k2p` outperforms `frontier` 42.88%)*:
-  - Both OFF (`cf_direct_action=False, cf_sign_by_adv=False`) is already measured by `frontier_cf_k2p_poe` (`41.33%`); both ON is `frontier_cf_signed_act_k2p`.
-  - Run at least one intermediate point to decouple their individual effects:
-    - **Direct-action only** (`cf_direct_action=True, cf_sign_by_adv=False`):
-      ```bash
-      bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --with-retrieval \
-        post_readiness.cf_sign_by_adv=False \
-        trainer.experiment_name=direct_frontier_cf_act_k2p_Qwen2.5-3B-Instruct
-      ```
-    - *(Optional)* **Sign-by-adv only** (`cf_direct_action=False, cf_sign_by_adv=True`):
-      ```bash
-      bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --with-retrieval \
-        post_readiness.cf_direct_action=False \
-        trainer.experiment_name=direct_frontier_cf_signed_full_k2p_Qwen2.5-3B-Instruct
-      ```
+
+*(Deferred: finer-grained switch ablations such as decoupling `cf_direct_action` vs. `cf_sign_by_adv` will only be considered after `frontier_cf_signed_act_k2p` is confirmed to work.)*
 
 ---
 
