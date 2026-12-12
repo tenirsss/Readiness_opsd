@@ -28,6 +28,7 @@ POE_MODE = "poe_log_ratio"
 CF_ATTR_POE_MODE = "cf_attr_poe"
 CF_ATTR_TRAJ_POE_MODE = "cf_attr_traj_poe"
 CF_ATTR_POE_MODES = {CF_ATTR_POE_MODE, CF_ATTR_TRAJ_POE_MODE}
+CF_CENTER_SCOPES = {"uid_k", "uid_k_outcome", "uid_k_pos_only"}
 ADDITIVE_MODES = {ADDITIVE_MODE, REGIME_MODE}
 
 
@@ -89,6 +90,9 @@ def validate_post_config(config):
             raise ValueError(f"{mode} requires finite |lambda| < 1")
         if config.env.env_name != "search":
             raise ValueError(f"{mode} requires the Search environment")
+        center_scope = str(post.get("cf_center_scope", "uid_k"))
+        if mode == CF_ATTR_POE_MODE and center_scope not in CF_CENTER_SCOPES:
+            raise ValueError(f"{mode} requires cf_center_scope in {sorted(CF_CENTER_SCOPES)}, got {center_scope!r}")
         return
     if mode == POE_MODE:
         if config.algorithm.adv_estimator != "grpo":
@@ -1083,15 +1087,26 @@ def compute_cf_attr_log_odds(
     enable_k1: bool = True,
     dedup_doc_u: bool = False,
     direct_action: bool = False,
+    center_scope: str = "uid_k",
+    advantages: torch.Tensor | None = None,
 ):
     """Compute step-aligned ex-post counterfactual tool attribution log-odds:
         U_{i,k} = mean_{t} (log pi(target_t | h_{k+1}) - log pi(target_t | h_{k+1}^{without o_k}))
         where target is full y_{k+1} (direct_action=False) or pure <search>/<answer> action after empty
         think shell (direct_action=True).
-        If dedup_doc_u=True, raw U_{i,k} values sharing the exact same retrieved document o_k within (uid, k)
-        are averaged first to eliminate downstream sampling variance between identical retrievals.
-        I_post[i,k] = beta_post * clip((U_eff_{i,k} - mean_{uid,k}(U_eff)) / (sigma_k + eps), -clip_post, clip_post)
+        If dedup_doc_u=True, raw U_{i,k} values sharing the exact same retrieved document o_k within each
+        centering group are averaged first to eliminate downstream sampling variance between identical retrievals.
+        center_scope controls the centering group:
+          - "uid_k": mixed group (uid, k) (legacy; when combined with sign(A_i), yields Cov(sign(A), U) > 0 bias)
+          - "uid_k_outcome": within-outcome subgroup (uid, k, sign(A_i)), ensuring E[sign(A_i) * I_post | uid, k] = 0
+          - "uid_k_pos_only": winning-outcome subgroup (uid, k, A_i > 0) only; A_i <= 0 rollouts get strictly 0.0
+        I_post[i,k] = beta_post * clip((U_eff_{i,k} - mean_group(U_eff)) / (sigma_k + eps), -clip_post, clip_post)
     """
+    if center_scope not in CF_CENTER_SCOPES:
+        raise ValueError(f"Unknown cf_center_scope: {center_scope!r}")
+    if center_scope != "uid_k" and advantages is None:
+        raise ValueError(f"cf_center_scope={center_scope!r} requires GRPO advantages tensor")
+
     shape = batch.batch["response_mask"].shape
     log_odds = torch.zeros(shape, dtype=torch.float32)
 
@@ -1105,8 +1120,10 @@ def compute_cf_attr_log_odds(
     old_lp = batch.batch["old_log_probs"].detach().cpu().float()
     resp_mask = batch.batch["response_mask"].detach().cpu().bool()
     cf_lp = cf_log_probs.detach().cpu().float() if cf_log_probs is not None else None
+    adv_cpu = advantages.detach().cpu().float() if advantages is not None else None
 
     raw_grouped = defaultdict(list)
+    seen_uid_k = set()
     raw_all_utils = []
     lengths = []
     direct_act_lens = []
@@ -1132,9 +1149,27 @@ def compute_cf_attr_log_odds(
         u = float(diff.mean().item())
         raw_all_utils.append(u)
         lengths.append(len(pair.search_columns))
-        raw_grouped[(pair.uid, pair.search_k)].append((pair, u))
+        seen_uid_k.add((pair.uid, pair.search_k))
 
-    # Optional same-document pooling within each (uid, k) group to remove downstream sampling noise
+        outcome_sign = 0
+        if adv_cpu is not None and pair.search_rows and pair.search_columns:
+            adv_val = float(adv_cpu[pair.search_rows[0], pair.search_columns[0]].item())
+            if math.isfinite(adv_val) and abs(adv_val) > GROUP_EPS:
+                outcome_sign = 1 if adv_val > 0.0 else -1
+
+        if center_scope == "uid_k":
+            group_key = (pair.uid, pair.search_k, 0)
+        elif center_scope == "uid_k_outcome":
+            if outcome_sign == 0:
+                continue
+            group_key = (pair.uid, pair.search_k, outcome_sign)
+        else:  # "uid_k_pos_only"
+            if outcome_sign <= 0:
+                continue
+            group_key = (pair.uid, pair.search_k, 1)
+        raw_grouped[group_key].append((pair, u, outcome_sign))
+
+    # Optional same-document pooling within each centering group to remove downstream sampling noise
     grouped = {}
     step_utils = defaultdict(list)
     all_utils = []
@@ -1142,18 +1177,18 @@ def compute_cf_attr_log_odds(
     contrast_groups = 0
     multi_item_groups = 0
     for key, items in raw_grouped.items():
-        _, k = key
+        _, k, _ = key
         if dedup_doc_u and len(items) >= 2:
             doc_buckets = defaultdict(list)
-            for idx_item, (pair, u) in enumerate(items):
+            for idx_item, (pair, u, _) in enumerate(items):
                 dkey = pair.obs_key if pair.obs_key else f"__unique_{idx_item}"
                 doc_buckets[dkey].append(u)
             doc_means = {dk: float(np.mean(vs)) for dk, vs in doc_buckets.items()}
             pooled_items = []
-            for idx_item, (pair, _) in enumerate(items):
+            for idx_item, (pair, _, osign) in enumerate(items):
                 dkey = pair.obs_key if pair.obs_key else f"__unique_{idx_item}"
                 u_eff = doc_means[dkey]
-                pooled_items.append((pair, u_eff))
+                pooled_items.append((pair, u_eff, osign))
                 step_utils[k].append(u_eff)
                 all_utils.append(u_eff)
             grouped[key] = pooled_items
@@ -1167,7 +1202,7 @@ def compute_cf_attr_log_odds(
             if len(items) >= 2:
                 multi_item_groups += 1
                 contrast_groups += 1
-            for _, u in items:
+            for _, u, _ in items:
                 step_utils[k].append(u)
                 all_utils.append(u)
 
@@ -1181,18 +1216,27 @@ def compute_cf_attr_log_odds(
 
     z_abs_all = []
     i_abs_all = []
+    signed_i_all = []
     i_abs_by_k = defaultdict(list)
     active_groups = 0
-    for (_, k), items in grouped.items():
+    active_pos_uid_k = set()
+    active_neg_uid_k = set()
+    for (uid, k, grp_sign), items in grouped.items():
         if len(items) < 2:
             continue
         active_groups += 1
-        vals = np.array([u for _, u in items], dtype=np.float64)
+        if grp_sign > 0:
+            active_pos_uid_k.add((uid, k))
+        elif grp_sign < 0:
+            active_neg_uid_k.add((uid, k))
+        vals = np.array([u for _, u, _ in items], dtype=np.float64)
         z = np.clip((vals - vals.mean()) / (step_sigma[k] + GROUP_EPS), -float(clip_post), float(clip_post))
         mods = float(beta_post) * z
-        for (pair, _), zv, iv in zip(items, z, mods, strict=True):
+        for (pair, _, osign), zv, iv in zip(items, z, mods, strict=True):
             z_abs_all.append(abs(float(zv)))
             i_abs_all.append(abs(float(iv)))
+            if osign != 0:
+                signed_i_all.append(float(osign * iv))
             i_abs_by_k[k].append(abs(float(iv)))
             for row in pair.search_rows:
                 log_odds[row, pair.search_columns] = float(iv)
@@ -1216,10 +1260,13 @@ def compute_cf_attr_log_odds(
         "cf_sigma_k2": float(step_sigma.get(2, 0.0)),
         "cf_z_abs_mean": mean(z_abs_all),
         "cf_i_post_abs_mean": mean(i_abs_all),
+        "cf_signed_i_post_mean": mean(signed_i_all),
         "cf_i_post_k1_abs_mean": mean(i_abs_by_k.get(1, [])),
         "cf_i_post_k2_abs_mean": mean(i_abs_by_k.get(2, [])),
         "cf_i_post_k3_abs_mean": mean(i_abs_by_k.get(3, [])),
         "cf_active_group_ratio": active_groups / max(len(grouped), 1),
+        "cf_pos_subgroup_ratio": len(active_pos_uid_k) / max(len(seen_uid_k), 1),
+        "cf_neg_subgroup_ratio": len(active_neg_uid_k) / max(len(seen_uid_k), 1),
         "cf_dedup_same_doc_group_ratio": same_doc_groups / max(multi_item_groups, 1),
         "cf_dedup_contrast_group_ratio": contrast_groups / max(multi_item_groups, 1),
         "cf_direct_action_len_mean": mean(direct_act_lens),

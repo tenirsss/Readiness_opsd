@@ -115,6 +115,10 @@ class EviSDRayTrainer(RayPPOTrainer):
                     float(post.get("beta_post", 0.45)),
                     float(post.get("clip_post", 3.0)),
                 )
+            center_scope = str(post.get("cf_center_scope", "uid_k"))
+            if center_scope != "uid_k":
+                # Outcome-conditioned subgroup centering requires GRPO advantages computed later in the step.
+                return (pairs, cf_lp, attempted_turns, source_attempts), {}
             return compute_cf_attr_log_odds(
                 batch,
                 pairs,
@@ -126,6 +130,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                 enable_k1=enable_k1,
                 dedup_doc_u=dedup_doc_u,
                 direct_action=direct_action,
+                center_scope=center_scope,
             )
         max_context = self.config.data.max_prompt_length + self.config.data.max_response_length
         traces, pair = prepare_traces(
@@ -226,6 +231,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                       f"dedup_doc_u={post.get('dedup_doc_u', False)} "
                       f"cf_direct_action={post.get('cf_direct_action', False)} "
                       f"cf_sign_by_adv={post.get('cf_sign_by_adv', False)} "
+                      f"cf_center_scope={post.get('cf_center_scope', 'uid_k')} "
                       f"teacher={use_teacher} (actor self-interventional)")
             else:
                 _, search_id, answer_id = action_boundary(self.tokenizer, post.empty_think_shell)
@@ -424,6 +430,25 @@ class EviSDRayTrainer(RayPPOTrainer):
                         student_log_probs = batch.batch["old_log_probs"]
                         teacher_lp = batch.batch.get("teacher_log_probs")
                         base_advantages = batch.batch["advantages"]
+
+                        if use_post and post_mode == CF_ATTR_POE_MODE and isinstance(post_modulation, tuple):
+                            cf_pairs, cf_lp, cf_attempted, cf_sources = post_modulation
+                            post_cfg = self.config.post_readiness
+                            post_modulation, post_metrics = compute_cf_attr_log_odds(
+                                batch,
+                                cf_pairs,
+                                cf_lp,
+                                cf_attempted,
+                                cf_sources,
+                                float(post_cfg.get("beta_post", 0.45)),
+                                float(post_cfg.get("clip_post", 3.0)),
+                                enable_k1=bool(post_cfg.get("enable_k1", True)),
+                                dedup_doc_u=bool(post_cfg.get("dedup_doc_u", False)),
+                                direct_action=bool(post_cfg.get("cf_direct_action", False)),
+                                center_scope=str(post_cfg.get("cf_center_scope", "uid_k")),
+                                advantages=base_advantages,
+                            )
+                            metrics.update(post_metrics)
 
                         evisd_cfg = self.config.algorithm.get("evisd", {})
                         _evisd_intermediates = None

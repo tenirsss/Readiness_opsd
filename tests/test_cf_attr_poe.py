@@ -227,6 +227,15 @@ def test_validate_cf_attr_config():
     assert post_enabled(cfg_traj) is True
     validate_post_config(cfg_traj)
 
+    for valid_scope in ("uid_k", "uid_k_outcome", "uid_k_pos_only"):
+        validate_post_config(OmegaConf.merge(cfg, {"post_readiness": {"cf_center_scope": valid_scope}}))
+    bad_scope = OmegaConf.merge(cfg, {"post_readiness": {"cf_center_scope": "invalid_scope"}})
+    try:
+        validate_post_config(bad_scope)
+        raise AssertionError("Expected ValueError for invalid cf_center_scope")
+    except ValueError:
+        pass
+
 
 def test_cf_attr_traj_poe_within_trajectory():
     tok = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=False)
@@ -603,6 +612,127 @@ def test_cf_attr_direct_action_and_outcome_signed():
     assert torch.allclose(new_adv_eg[1, p1.search_columns], torch.tensor(1.5 - 0.2 * 1.5), atol=1e-5)
 
 
+def test_cf_attr_within_outcome_zero_covariance_bias():
+    """Verify uid_k_outcome and uid_k_pos_only eliminate the Cov(sign(A), U) > 0 positive bias."""
+    tok = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=False)
+    pw, rw = 192, 64
+
+    # Strongly outcome-correlated U_direct at k=2 (exact failure mode observed in step_100 NQ groups):
+    #   t1, t2 (correct, A=+1.0): U_direct = 0.85, 0.65 (both above mixed mean 0.425!)
+    #   t3, t4 (wrong,   A=-1.0): U_direct = 0.15, 0.05 (both below mixed mean 0.425!)
+    spec = [
+        ("q1", "t1", 0, "nq", "Q: q1?\n", "<think>a</think><search>s1</search>", "<documents>Doc 1</documents>"),
+        ("q1", "t1", 1, "nq", "Q: q1?\n<documents>Doc 1</documents>\n", "<think>b</think><search>q good 1</search>", "<documents>Doc G1</documents>"),
+        ("q1", "t1", 2, "nq", "Q: q1?\n<documents>Doc 1</documents>\n<documents>Doc G1</documents>\n", "<think>c</think><answer>Ans</answer>", ""),
+        ("q1", "t2", 0, "nq", "Q: q1?\n", "<think>a</think><search>s1</search>", "<documents>Doc 1</documents>"),
+        ("q1", "t2", 1, "nq", "Q: q1?\n<documents>Doc 1</documents>\n", "<think>b</think><search>q good 2</search>", "<documents>Doc G2</documents>"),
+        ("q1", "t2", 2, "nq", "Q: q1?\n<documents>Doc 1</documents>\n<documents>Doc G2</documents>\n", "<think>c</think><answer>Ans</answer>", ""),
+        ("q1", "t3", 0, "nq", "Q: q1?\n", "<think>a</think><search>s1</search>", "<documents>Doc 1</documents>"),
+        ("q1", "t3", 1, "nq", "Q: q1?\n<documents>Doc 1</documents>\n", "<think>b</think><search>q bad 1</search>", "<documents>Doc B1</documents>"),
+        ("q1", "t3", 2, "nq", "Q: q1?\n<documents>Doc 1</documents>\n<documents>Doc B1</documents>\n", "<think>c</think><answer>Wrong1</answer>", ""),
+        ("q1", "t4", 0, "nq", "Q: q1?\n", "<think>a</think><search>s1</search>", "<documents>Doc 1</documents>"),
+        ("q1", "t4", 1, "nq", "Q: q1?\n<documents>Doc 1</documents>\n", "<think>b</think><search>q bad 2</search>", "<documents>Doc B2</documents>"),
+        ("q1", "t4", 2, "nq", "Q: q1?\n<documents>Doc 1</documents>\n<documents>Doc B2</documents>\n", "<think>c</think><answer>Wrong2</answer>", ""),
+    ]
+
+    inps, attns, resps, rmasks = [], [], [], []
+    for _, _, _, _, pr, rs, _ in spec:
+        i, a, r, m = _make_row(tok, pr, rs, pw, rw)
+        inps.append(i); attns.append(a); resps.append(r); rmasks.append(m)
+
+    B = len(spec)
+    old_lp = torch.full((B, rw), -0.5, dtype=torch.float32)
+    batch = DataProto.from_dict(
+        tensors={
+            "input_ids": torch.stack(inps),
+            "attention_mask": torch.stack(attns),
+            "responses": torch.stack(resps),
+            "response_mask": torch.stack(rmasks),
+            "old_log_probs": old_lp,
+        },
+        non_tensors={
+            "uid": np.array([x[0] for x in spec], dtype=object),
+            "traj_uid": np.array([x[1] for x in spec], dtype=object),
+            "turn_step": np.array([x[2] for x in spec], dtype=np.int64),
+            "data_source": np.array([x[3] for x in spec], dtype=object),
+            "is_action_valid": np.array([True] * B, dtype=bool),
+            "search_feedback": np.array([x[6] for x in spec], dtype=object),
+        },
+    )
+
+    pairs, attempted, src_att = prepare_counterfactual_pairs(batch, tok, enable_k1=False, direct_action=True)
+    u_map = {"t1": 0.85, "t2": 0.65, "t3": 0.15, "t4": 0.05}
+    cf_rows = []
+    for p in pairs:
+        u = u_map[p.traj_uid]
+        cf_rows.append(torch.full((rw,), -0.2, dtype=torch.float32))
+        cf_rows.append(torch.full((rw,), -0.2 - u, dtype=torch.float32))
+    cf_lp = torch.stack(cf_rows)
+
+    adv = torch.zeros((B, rw), dtype=torch.float32)
+    adv[0:6] = 1.0
+    adv[6:12] = -1.0
+    zeros = torch.zeros((B, rw), dtype=torch.float32)
+
+    p1 = next(p for p in pairs if p.traj_uid == "t1")
+    p2 = next(p for p in pairs if p.traj_uid == "t2")
+    p3 = next(p for p in pairs if p.traj_uid == "t3")
+    p4 = next(p for p in pairs if p.traj_uid == "t4")
+
+    # 1) Legacy mixed uid_k: reproduces the exact covariance positive bias (all 4 get positive signed I_post!)
+    lo_mix, m_mix = compute_cf_attr_log_odds(
+        batch, pairs, cf_lp, attempted, src_att,
+        beta_post=0.45, clip_post=3.0, enable_k1=False, dedup_doc_u=True,
+        direct_action=True, center_scope="uid_k", advantages=adv,
+    )
+    assert m_mix["post_readiness/cf_signed_i_post_mean"] > 0.30
+
+    # 2) uid_k_outcome: exact zero signed mean within both A>0 and A<0 subgroups!
+    lo_out, m_out = compute_cf_attr_log_odds(
+        batch, pairs, cf_lp, attempted, src_att,
+        beta_post=0.45, clip_post=3.0, enable_k1=False, dedup_doc_u=True,
+        direct_action=True, center_scope="uid_k_outcome", advantages=adv,
+    )
+    assert abs(m_out["post_readiness/cf_signed_i_post_mean"]) < 1e-6
+    assert math.isclose(m_out["post_readiness/cf_pos_subgroup_ratio"], 1.0, rel_tol=1e-6)
+    assert math.isclose(m_out["post_readiness/cf_neg_subgroup_ratio"], 1.0, rel_tol=1e-6)
+    new_out, _ = apply_evisd_advantage_modulation(
+        advantages=adv, student_log_probs=zeros, teacher_log_probs=zeros,
+        response_mask=batch.batch["response_mask"].float(), modulation_mask=zeros,
+        beta=5.0, evisd_lambda=0.2, post_log_odds=lo_out, sign_post_by_adv=True,
+    )
+    a1 = new_out[1, p1.search_columns[0]].item()
+    a2 = new_out[4, p2.search_columns[0]].item()
+    a3 = new_out[7, p3.search_columns[0]].item()
+    a4 = new_out[10, p4.search_columns[0]].item()
+    assert a1 > 1.0 > a2 > 0.0 and 0.0 > a4 > -1.0 > a3
+    assert abs((a1 - 1.0) + (a2 - 1.0)) < 1e-5  # zero-sum within A>0
+    assert abs((a3 + 1.0) + (a4 + 1.0)) < 1e-5  # zero-sum within A<0
+
+    # 3) uid_k_pos_only: zero covariance bias AND strictly zero perturbation on A<0 rollouts!
+    lo_pos, m_pos = compute_cf_attr_log_odds(
+        batch, pairs, cf_lp, attempted, src_att,
+        beta_post=0.45, clip_post=3.0, enable_k1=False, dedup_doc_u=True,
+        direct_action=True, center_scope="uid_k_pos_only", advantages=adv,
+    )
+    assert abs(m_pos["post_readiness/cf_signed_i_post_mean"]) < 1e-6
+    assert math.isclose(m_pos["post_readiness/cf_pos_subgroup_ratio"], 1.0, rel_tol=1e-6)
+    assert m_pos["post_readiness/cf_neg_subgroup_ratio"] == 0.0
+    assert torch.all(lo_pos[7] == 0.0) and torch.all(lo_pos[10] == 0.0)
+    new_pos, _ = apply_evisd_advantage_modulation(
+        advantages=adv, student_log_probs=zeros, teacher_log_probs=zeros,
+        response_mask=batch.batch["response_mask"].float(), modulation_mask=zeros,
+        beta=5.0, evisd_lambda=0.2, post_log_odds=lo_pos, sign_post_by_adv=True,
+    )
+    b1 = new_pos[1, p1.search_columns[0]].item()
+    b2 = new_pos[4, p2.search_columns[0]].item()
+    b3 = new_pos[7, p3.search_columns[0]].item()
+    b4 = new_pos[10, p4.search_columns[0]].item()
+    assert b1 > 1.0 > b2 > 0.0
+    assert abs((b1 - 1.0) + (b2 - 1.0)) < 1e-5
+    assert math.isclose(b3, -1.0, abs_tol=1e-6) and math.isclose(b4, -1.0, abs_tol=1e-6)
+
+
 if __name__ == "__main__":
     test_ablate_last_observation()
     test_prepare_build_and_compute_cf_attr()
@@ -610,4 +740,5 @@ if __name__ == "__main__":
     test_cf_attr_traj_poe_within_trajectory()
     test_cf_attr_k2p_and_same_doc_dedup()
     test_cf_attr_direct_action_and_outcome_signed()
-    print("ALL test_cf_attr_poe & signed_direct_action CHECKS PASSED!")
+    test_cf_attr_within_outcome_zero_covariance_bias()
+    print("ALL test_cf_attr_poe, signed_direct_action & within_outcome CHECKS PASSED!")
