@@ -22,7 +22,8 @@ This repository extends [JiananXie/EviSD](https://github.com/JiananXie/EviSD) wi
    - `frontier_cf_traj_poe` — Within-Trajectory Counterfactual Tool Attribution (`post_readiness.mode=cf_attr_traj_poe`, `beta_post=0.45`, `clip_post=3.0`).
    - `frontier_cf_k2p_poe` — Turn >= 2 Counterfactual Attribution with same-doc pooling (`enable_k1=False`, `dedup_doc_u=True`).
    - `frontier_cf_signed_act_k2p` — Direct-Action Advantage-Signed Turn >= 2 Counterfactual Attribution (`enable_k1=False`, `dedup_doc_u=True`, `cf_direct_action=True`, `cf_sign_by_adv=True`, `cf_center_scope=uid_k`, `beta_post=0.45`, `clip_post=3.0`).
-   - `frontier_cf_pos_act_k2p` / `frontier_cf_outcome_act_k2p` — Zero-Bias Within-Outcome Subgroup-Centered Direct-Action CF Attribution (`cf_center_scope=uid_k_pos_only` or `uid_k_outcome`, eliminating the mixed-group $\operatorname{Cov}(\operatorname{sign}(A), U) > 0$ bias discovered in `frontier_cf_signed_act_k2p`).
+   - `frontier_cf_pos_act_k2p` / `cf_pos_act_k2p` / `frontier_cf_outcome_act_k2p` — Zero-Bias Within-Outcome Subgroup-Centered Direct-Action CF Attribution (`cf_center_scope=uid_k_pos_only` or `uid_k_outcome`, eliminating the mixed-group $\operatorname{Cov}(\operatorname{sign}(A), U) > 0$ bias).
+   - `frontier_cf_comp` / `cf_pos_global` — **Wave 3 Complementary EviSD** (`cf_center_scope=uid_k_pos_only`, `cf_scale_scope=global`, and for `frontier_cf_comp`, `cf_unannotated_only=True`): eliminates $k=3$ per-step std noise amplification and eliminates mid-training Pre/Post conflict on annotated HotpotQA turns (also cutting CF forward compute by ~55%).
 3. **High-Throughput CPU FAISS Retrieval & H100/H200 Profiles**:
    - `retrieval_h8.sh` + `search_r1/search/retrieval_server.py`: auto-scales CPU FAISS OpenMP/MKL threads by container `nproc` (`>=120` → 48 threads; `>=64` → 32 threads; `>=32` → 16 threads; else 8).
    - `scripts/repro/run_direct_3b.sh`: supports `EVISD_H8_PROFILE={80, 80_fast, 141, 141_fast}` and single-command foreground launch (`--with-retrieval`) via `scripts/repro/launch_with_retrieval.py`.
@@ -41,7 +42,7 @@ This repository extends [JiananXie/EviSD](https://github.com/JiananXie/EviSD) wi
 | `verl/trainer/ppo/evisd_teacher.py` | Privileged context extraction (`_extract_supporting_evidence`, `_extract_answer_aliases`) |
 | `verl/trainer/ppo/evisd_utils.py` | Pre-injection modes, advantage-signed post log-odds modulation (`sign_post_by_adv`), & config validation |
 | `verl/workers/fsdp_workers.py` | `ActorRolloutRefWorker.compute_post_readiness` FSDP forward worker |
-| `verl/trainer/config/ppo_trainer.yaml` | Default Hydra config sections for `algorithm.evisd`, `teacher_privilege`, `post_readiness` (incl. `dedup_doc_u`, `cf_direct_action`, `cf_sign_by_adv`, `cf_center_scope`) |
+| `verl/trainer/config/ppo_trainer.yaml` | Default Hydra config sections for `algorithm.evisd`, `teacher_privilege`, `post_readiness` (incl. `dedup_doc_u`, `cf_direct_action`, `cf_sign_by_adv`, `cf_center_scope`, `cf_scale_scope`, `cf_unannotated_only`) |
 | `agent_system/environments/env_package/search/projection.py` | Search action parsing & formatting |
 | `search_r1/search/retrieval_server.py` | Local HTTP FAISS retrieval server (`/retrieve`, `/openapi.json`) |
 | `retrieval_h8.sh` | Portable CPU FAISS server launcher with `nproc`-based thread auto-scaling |
@@ -240,9 +241,12 @@ bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --check
 | `frontier_cf_traj_poe` | Dynamic Frontier + Within-Trajectory CF Attribution | `post_readiness.mode=cf_attr_traj_poe, beta_post=0.45, clip_post=3.0` |
 | `frontier_cf_k2p_poe` | Dynamic Frontier + Turn>=2 Dedup-Doc CF Attribution | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, beta_post=0.45, clip_post=3.0` |
 | `frontier_cf_signed_act_k2p` | Dynamic Frontier + Direct-Action Adv-Signed Turn>=2 CF Attribution (mixed `uid_k`) | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k, beta_post=0.45, clip_post=3.0` |
-| `frontier_cf_pos_act_k2p` | **Zero-Bias Winner-Only** Direct-Action CF Attribution (`A>0` subgroup centering) | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, beta_post=0.45, clip_post=3.0` |
-| `frontier_cf_outcome_act_k2p` | **Zero-Bias Both-Outcome** Direct-Action CF Attribution (`(uid, k, sign(A))` subgroup centering) | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_outcome, beta_post=0.45, clip_post=3.0` |
-| `cf_signed_act_k2p` | Standalone New Post Ablation (no Dynamic Frontier) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0` |
+| `frontier_cf_pos_act_k2p` | Zero-Bias Winner-Only Direct-Action CF Attribution (`A>0` subgroup centering) | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, beta_post=0.45, clip_post=3.0` |
+| `cf_pos_act_k2p` | Standalone Zero-Bias Winner-Only CF Ablation (no Frontier) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, beta_post=0.45, clip_post=3.0` |
+| `frontier_cf_outcome_act_k2p` | Zero-Bias Both-Outcome Direct-Action CF Attribution (`(uid, k, sign(A))` subgroup centering) | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_outcome, beta_post=0.45, clip_post=3.0` |
+| `cf_pos_global` | Standalone Zero-Bias Winner-Only CF + Global $\sigma$ | `frontier=False, ..., cf_center_scope=uid_k_pos_only, cf_scale_scope=global` |
+| **`frontier_cf_comp`** | **Wave 3 Full Complementary EviSD** (Frontier on annotated + Global-$\sigma$ Zero-Bias CF on unannotated) | `frontier=True, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, cf_scale_scope=global, cf_unannotated_only=True, beta_post=0.45, clip_post=3.0` |
+| `cf_signed_act_k2p` | Standalone New Post Ablation (mixed `uid_k`, legacy Wave 1) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0` |
 
 ### 5.3 Launch Command (Foreground Single-Job with Built-In CPU Retriever)
 
@@ -337,38 +341,72 @@ All numbers below are from our verified **51,713-question** greedy native rollou
 | **7-Domain Macro EM** | **41.09%** | **42.88%** | **42.46%** | **41.88%** | **40.63%** | **41.05%** | **40.70%** | **41.32%** | **41.33%** | **40.71%** |
 
 Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
-- `direct_post`: `37.05% → 41.12% → 42.46%`
-- `direct_frontier_post`: `37.76% → 41.08% → 41.88%`
-- `direct_frontier_cf_k2p_poe`: `38.60% → 40.17% → 41.33%`
-- `direct_frontier_cf_poe`: `37.05% → 40.75% → 41.32%`
-- `direct_frontier_hcr`: `37.70% → 40.85% → 41.05%`
-- `direct_frontier_cf_signed_act_k2p`: `38.68% → 36.13% → 40.71%` *(all-time high @100, then covariance bias dip @200)*
-- `direct_frontier_poe`: `38.10% → 40.35% → 40.70%`
-- `direct_frontier_v25_post`: `37.72% → 39.81% → 40.63%`
+- `3B direct_post`: `37.05% → 41.12% → 42.46%`
+- `3B direct_frontier_cf_pos_act_k2p` (Wave 2): `36.77% → 40.45% → 42.10%` *(PopQA **47.80%** all-time 3B #1)*
+- `3B direct_frontier_post`: `37.76% → 41.08% → 41.88%`
+- `3B direct_cf_pos_act_k2p` (Wave 2): `36.68% → 40.55% → 41.66%`
+- `3B direct_frontier_cf_k2p_poe`: `38.60% → 40.17% → 41.33%`
+- `3B direct_frontier_cf_poe`: `37.05% → 40.75% → 41.32%`
+- `3B direct_frontier_cf_signed_act_k2p`: `38.68% → 36.13% → 40.71%`
+- `7B orig` (Wave 1): `41.22% → 44.53% → 45.06%` (6-dom `45.64%`)
+- `7B cf_signed_act_k2p` (Wave 1): `43.00% → 44.79% → 44.30%`
+- `7B frontier_cf_signed_act_k2p` (Wave 1): `42.19% → 44.56% → 45.70%`
+- `7B cf_pos_act_k2p` (Wave 2): `— → 45.05% → 45.44%` (6-dom **`46.35%`** #1; NQ **`50.14%`**, 2Wiki **`47.76%`**)
+- `7B frontier_cf_pos_act_k2p` (Wave 2): `— → 45.02% → 45.91%` (**7B SOTA**; MuSiQue **`21.56%`**, Bamboogle **`46.40%`**)
 
 ---
 
-## 8. Pending Experiments & Post Ablation TODOs
+## 8. Pending Experiments & Wave 3 TODOs
 
-> **Note on Old vs. New `post` Definition**: The completed `direct_post` (`42.46%`) ablation corresponds to the **old Stop-Odds Readiness** definition (frozen ref model $\Delta S_k$ at `<answer>`/`<search>` boundary). The new **Counterfactual Tool Attribution (`cf_attr_poe`)** replaces $\Delta S_k$ with actor self-interventional document ablation $U_k$, so its standalone & component ablations below are tracked separately.
+### 8.1 Completed Wave 1 + Wave 2 Findings
+- [x] **Wave 1 + Wave 2 (3B & 7B) Completed**: Zero-bias `uid_k_pos_only` achieved **4/4 positive gains** over mixed `uid_k` (`+1.10`, `+1.39`, `+1.14`, `+0.21 pp`).
+- [x] **Deep Diagnostics Completed** (see [METHOD.md](METHOD.md#3-evolution--do-not-repeat-failure-ledger), Lesson 8):
+  1. Per-step `step_sigma[k]` amplified tiny $k=3$ utility (`u_k3=0.123`) into `|i_k3|=0.146 > |i_k2|=0.130`, causing 3B MuSiQue timeouts (`9.9%–14.9%`) and 7B single-hop turn drift (`1.53 → 2.31`) → fixed by **`cf_scale_scope=global`**.
+  2. Mid-training Pre/Post conflict lifted `25%–31%` of winning annotated HotpotQA `delta_pre < 0` turns → fixed by **`cf_unannotated_only=True`** (non-overlapping complementary routing; variant `frontier_cf_comp`).
+  3. Both 7B Wave 2 models gained `+0.85 to +0.89 pp` from step 200 → 300 without saturating (`entropy 0.167–0.192`) → extend 7B runs to **400 steps**.
 
-### 8.1 Completed Run & Root-Cause Finding: `frontier_cf_signed_act_k2p`
-- [x] **Training & 51,713-Question 7-Domain Eval Completed** (`38.68% @100 → 36.13% @200 → 40.71% @300`):
-  - **Solved**: `cf_direct_action=True` eliminated 99.9% of `"Definition of ..."` novelty hacking (`2,664 → 3` in shard 0), lifted PopQA to **47.43%** (#1 overall), and restored step-300 `valid_answer_rate` to **99.3%–100.0%**.
-  - **Root Cause Identified**: Centering $U$ across the mixed `(uid, k)` group before multiplying by $\operatorname{sign}(A_i)$ created a positive covariance shift $\operatorname{Cov}(\operatorname{sign}(A_i), U_{i,2}) > 0$, giving **both** correct and wrong $k=2$ rollouts positive expected bonuses and collapsing all 7 domains at step 300 to 2.00 searches (99% 2-turn / 65.1% duplicate queries on NQ). See [METHOD.md](METHOD.md#3-evolution--do-not-repeat-failure-ledger) (Lesson 7).
+### 8.2 Wave 3 Priority Experiment TODOs (H200 `141_fast` / H100 `80_fast`)
 
-### 8.2 Next Zero-Bias Counterfactual Verdict & Scaling TODOs
-- [ ] **Zero-Bias Winner-Only CF Verdict (`frontier_cf_pos_act_k2p`)** *(fixes the covariance positive bias via `cf_center_scope=uid_k_pos_only`, while avoiding false penalties on good retrievals inside failed trajectories)*:
+1. **[ ] `3B frontier_cf_comp` (300 steps + 7-domain eval `300 / 200 / 100`)** — Full Complementary EviSD on 3B (`cf_center_scope=uid_k_pos_only`, `cf_scale_scope=global`, `cf_unannotated_only=True`):
     ```bash
     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    EVISD_H8_PROFILE=80_fast \
+    EVISD_MODEL=Qwen2.5-3B-Instruct \
+    EVISD_H8_PROFILE=141_fast \
     EVISD_RETRIEVAL_THREADS=48 \
     EVISD_RETRIEVAL_PORT=8014 \
-    bash scripts/repro/run_direct_3b.sh frontier_cf_pos_act_k2p --with-retrieval \
-      2>&1 | tee outputs/direct_3b/run_direct_frontier_cf_pos_act_k2p.log
+    EVISD_TOTAL_STEPS=300 \
+    bash scripts/repro/run_direct_3b.sh frontier_cf_comp --with-retrieval \
+      2>&1 | tee outputs/direct_3b/run_direct_frontier_cf_comp_3b.log
     ```
-- [ ] *(Optional symmetrical comparison)* **Zero-Bias Both-Outcome CF (`frontier_cf_outcome_act_k2p`)**: `cf_center_scope=uid_k_outcome` (centers within both `(uid, k, A>0)` and `(uid, k, A<0)` subgroups).
-- [ ] *(Optional)* **7B Scaling of Dynamic Frontier OPSD**: run `EVISD_MODEL=Qwen2.5-7B-Instruct` on `orig` vs. `frontier` (and the winning CF variant if it beats `42.88%`).
+
+2. **[ ] `7B frontier_cf_comp` (400 steps + 7-domain eval `400 / 300 / 200 / 100`)** — Full Complementary EviSD on 7B with 400-step budget (keep all 4 checkpoints via `EVISD_MAX_CKPTS=4`):
+    ```bash
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+    EVISD_MODEL=Qwen2.5-7B-Instruct \
+    EVISD_H8_PROFILE=141_fast \
+    EVISD_RETRIEVAL_THREADS=48 \
+    EVISD_RETRIEVAL_PORT=8014 \
+    EVISD_TOTAL_STEPS=400 \
+    EVISD_MAX_CKPTS=4 \
+    bash scripts/repro/run_direct_3b.sh frontier_cf_comp --with-retrieval \
+      2>&1 | tee outputs/direct_3b/run_direct_frontier_cf_comp_7b_400.log
+    ```
+
+3. **[ ] `7B orig` Resume `300 → 400` Steps (+ 7-domain eval `400`)** — Fair 400-step baseline comparison against `7B frontier_cf_comp`:
+   - Point `EVISD_OUTPUT_ROOT` (or `EVISD_EXPERIMENT_NAME`) to the **exact existing Wave 1 `direct_orig_Qwen2.5-7B-Instruct` directory** containing `checkpoints/global_step_300` & `latest_checkpointed_iteration.txt` (`trainer.resume_mode=auto` automatically resumes from step 300 to step 400!):
+    ```bash
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+    EVISD_MODEL=Qwen2.5-7B-Instruct \
+    EVISD_H8_PROFILE=141_fast \
+    EVISD_RETRIEVAL_THREADS=48 \
+    EVISD_RETRIEVAL_PORT=8014 \
+    EVISD_TOTAL_STEPS=400 \
+    EVISD_MAX_CKPTS=4 \
+    bash scripts/repro/run_direct_3b.sh orig --with-retrieval \
+      2>&1 | tee -a outputs/direct_3b/run_direct_orig_7b_resume400.log
+    ```
+
+4. **[ ] *(Optional 2×2 baseline completion)* `7B frontier` (300/400 steps)**: completes the `orig / frontier / cf_pos / frontier_cf_comp` 2×2 ablation table on 7B.
 
 ---
 

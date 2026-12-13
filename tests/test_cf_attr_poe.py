@@ -236,6 +236,15 @@ def test_validate_cf_attr_config():
     except ValueError:
         pass
 
+    for valid_scale in ("per_step", "global"):
+        validate_post_config(OmegaConf.merge(cfg, {"post_readiness": {"cf_scale_scope": valid_scale}}))
+    bad_scale = OmegaConf.merge(cfg, {"post_readiness": {"cf_scale_scope": "invalid_scale"}})
+    try:
+        validate_post_config(bad_scale)
+        raise AssertionError("Expected ValueError for invalid cf_scale_scope")
+    except ValueError:
+        pass
+
 
 def test_cf_attr_traj_poe_within_trajectory():
     tok = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=False)
@@ -733,6 +742,122 @@ def test_cf_attr_within_outcome_zero_covariance_bias():
     assert math.isclose(b3, -1.0, abs_tol=1e-6) and math.isclose(b4, -1.0, abs_tol=1e-6)
 
 
+def test_cf_attr_global_sigma_and_unannotated_only():
+    """Verify:
+    1) scale_scope='global' eliminates late-turn (k=3) std amplification without hardcoding max_k;
+    2) unannotated_only=True skips annotated HotpotQA rows (both via privilege_stats and metadata fallback)
+       so ex-ante Frontier and ex-post CF operate on strictly non-overlapping regimes.
+    """
+    from verl.trainer.ppo.teacher_privilege import Selection
+
+    tok = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=False)
+    pw, rw = 192, 64
+
+    # Annotated question q_ann (HotpotQA, 2 winning rollouts at k=2) -> MUST be skipped when unannotated_only=True
+    # Unannotated question q_un (NQ, 2 winning rollouts with k=2 large spread + k=3 tiny spread)
+    spec = [
+        # q_ann, t_a1 (rows 0..2)
+        ("q_ann", "t_a1", 0, "hotpotqa", "Q: ann?\n", "<think>a</think><search>s1</search>", "<documents>D1</documents>"),
+        ("q_ann", "t_a1", 1, "hotpotqa", "Q: ann?\n<documents>D1</documents>\n", "<think>b</think><search>ann q1</search>", "<documents>DA1</documents>"),
+        ("q_ann", "t_a1", 2, "hotpotqa", "Q: ann?\n<documents>D1</documents>\n<documents>DA1</documents>\n", "<think>c</think><answer>A1</answer>", ""),
+        # q_ann, t_a2 (rows 3..5)
+        ("q_ann", "t_a2", 0, "hotpotqa", "Q: ann?\n", "<think>a</think><search>s1</search>", "<documents>D1</documents>"),
+        ("q_ann", "t_a2", 1, "hotpotqa", "Q: ann?\n<documents>D1</documents>\n", "<think>b</think><search>ann q2</search>", "<documents>DA2</documents>"),
+        ("q_ann", "t_a2", 2, "hotpotqa", "Q: ann?\n<documents>D1</documents>\n<documents>DA2</documents>\n", "<think>c</think><answer>A1</answer>", ""),
+        # q_un, t_u1 (rows 6..9): k=1, k=2 (U=0.90), k=3 (U=0.12), answer
+        ("q_un", "t_u1", 0, "nq", "Q: un?\n", "<think>a</think><search>u1</search>", "<documents>U1</documents>"),
+        ("q_un", "t_u1", 1, "nq", "Q: un?\n<documents>U1</documents>\n", "<think>b</think><search>u2 good</search>", "<documents>UG2</documents>"),
+        ("q_un", "t_u1", 2, "nq", "Q: un?\n<documents>U1</documents>\n<documents>UG2</documents>\n", "<think>c</think><search>u3 tiny hi</search>", "<documents>UT3A</documents>"),
+        ("q_un", "t_u1", 3, "nq", "Q: un?\n<documents>U1</documents>\n<documents>UG2</documents>\n<documents>UT3A</documents>\n", "<think>d</think><answer>U</answer>", ""),
+        # q_un, t_u2 (rows 10..13): k=1, k=2 (U=0.10), k=3 (U=0.08), answer
+        ("q_un", "t_u2", 0, "nq", "Q: un?\n", "<think>a</think><search>u1</search>", "<documents>U1</documents>"),
+        ("q_un", "t_u2", 1, "nq", "Q: un?\n<documents>U1</documents>\n", "<think>b</think><search>u2 weak</search>", "<documents>UW2</documents>"),
+        ("q_un", "t_u2", 2, "nq", "Q: un?\n<documents>U1</documents>\n<documents>UW2</documents>\n", "<think>c</think><search>u3 tiny lo</search>", "<documents>UT3B</documents>"),
+        ("q_un", "t_u2", 3, "nq", "Q: un?\n<documents>U1</documents>\n<documents>UW2</documents>\n<documents>UT3B</documents>\n", "<think>d</think><answer>U</answer>", ""),
+    ]
+
+    inps, attns, resps, rmasks = [], [], [], []
+    for _, _, _, _, pr, rs, _ in spec:
+        i, a, r, m = _make_row(tok, pr, rs, pw, rw)
+        inps.append(i); attns.append(a); resps.append(r); rmasks.append(m)
+
+    B = len(spec)
+    ann_meta = {
+        "supporting_facts": {"title": ["DocA"], "sent_id": [0]},
+        "context": {"title": ["DocA"], "sentences": [["DocA is gold."]]},
+    }
+    metadata = np.array([ann_meta if x[0] == "q_ann" else {} for x in spec], dtype=object)
+    batch = DataProto.from_dict(
+        tensors={
+            "input_ids": torch.stack(inps),
+            "attention_mask": torch.stack(attns),
+            "responses": torch.stack(resps),
+            "response_mask": torch.stack(rmasks),
+            "old_log_probs": torch.full((B, rw), -0.5, dtype=torch.float32),
+        },
+        non_tensors={
+            "uid": np.array([x[0] for x in spec], dtype=object),
+            "traj_uid": np.array([x[1] for x in spec], dtype=object),
+            "turn_step": np.array([x[2] for x in spec], dtype=np.int64),
+            "data_source": np.array([x[3] for x in spec], dtype=object),
+            "is_action_valid": np.array([True] * B, dtype=bool),
+            "search_feedback": np.array([x[6] for x in spec], dtype=object),
+            "metadata": metadata,
+        },
+    )
+
+    # 1) Metadata fallback: unannotated_only=True skips all q_ann rows, keeps only q_un k=2,3 (4 pairs)
+    pairs_meta, att_meta, src_meta = prepare_counterfactual_pairs(
+        batch, tok, enable_k1=False, direct_action=True, unannotated_only=True,
+    )
+    assert len(pairs_meta) == 4 and all(p.uid == "q_un" for p in pairs_meta)
+    assert att_meta == 4
+    assert src_meta["hotpotqa"] == [2, 2] and src_meta["nq"] == [3, 3]
+
+    # 2) Explicit privilege_stats path matches metadata path identically
+    priv = [
+        Selection("", 1.0, 1.0, 1.0, False, False, False, x[2], has_evidence=(x[0] == "q_ann"))
+        for x in spec
+    ]
+    pairs_priv, att_priv, src_priv = prepare_counterfactual_pairs(
+        batch, tok, enable_k1=False, direct_action=True, unannotated_only=True, privilege_stats=priv,
+    )
+    assert len(pairs_priv) == 4 and all(p.uid == "q_un" for p in pairs_priv)
+    assert att_priv == 4
+
+    # Build synthetic direct-action log-probs: k=2 spread 0.80 (0.90 vs 0.10), k=3 spread 0.04 (0.12 vs 0.08)
+    u_map = {("t_u1", 2): 0.90, ("t_u2", 2): 0.10, ("t_u1", 3): 0.12, ("t_u2", 3): 0.08}
+    cf_rows = []
+    for p in pairs_priv:
+        u = u_map[(p.traj_uid, p.search_k)]
+        cf_rows.append(torch.full((rw,), -0.2, dtype=torch.float32))
+        cf_rows.append(torch.full((rw,), -0.2 - u, dtype=torch.float32))
+    cf_lp = torch.stack(cf_rows)
+    adv = torch.ones((B, rw), dtype=torch.float32)
+
+    # Legacy per_step amplifies tiny k=3 spread (0.04) to exact same magnitude as k=2 spread (0.80)!
+    lo_step, m_step = compute_cf_attr_log_odds(
+        batch, pairs_priv, cf_lp, att_priv, src_priv,
+        beta_post=0.45, clip_post=3.0, enable_k1=False, dedup_doc_u=True,
+        direct_action=True, center_scope="uid_k_pos_only", advantages=adv, scale_scope="per_step",
+    )
+    assert math.isclose(m_step["post_readiness/cf_i_post_k3_abs_mean"], m_step["post_readiness/cf_i_post_k2_abs_mean"], rel_tol=1e-4)
+
+    # Global scale naturally shrinks tiny k=3 spread by 20x (0.04 / 0.80 = 1/20) with ZERO hardcoded max_k!
+    lo_glob, m_glob = compute_cf_attr_log_odds(
+        batch, pairs_priv, cf_lp, att_priv, src_priv,
+        beta_post=0.45, clip_post=3.0, enable_k1=False, dedup_doc_u=True,
+        direct_action=True, center_scope="uid_k_pos_only", advantages=adv, scale_scope="global",
+    )
+    assert m_glob["post_readiness/cf_global_sigma"] > 0.0
+    assert abs(m_glob["post_readiness/cf_signed_i_post_mean"]) < 1e-6
+    ratio_k3_k2 = m_glob["post_readiness/cf_i_post_k3_abs_mean"] / m_glob["post_readiness/cf_i_post_k2_abs_mean"]
+    assert math.isclose(ratio_k3_k2, 0.04 / 0.80, rel_tol=1e-4), f"Expected 1/20 decay, got {ratio_k3_k2}"
+    # Annotated HotpotQA rows (0..5) strictly untouched (0.0)
+    assert torch.all(lo_glob[0:6] == 0.0)
+    assert math.isclose(m_glob["post_readiness/valid_turn_ratio"], 1.0, rel_tol=1e-6)
+
+
 if __name__ == "__main__":
     test_ablate_last_observation()
     test_prepare_build_and_compute_cf_attr()
@@ -741,4 +866,5 @@ if __name__ == "__main__":
     test_cf_attr_k2p_and_same_doc_dedup()
     test_cf_attr_direct_action_and_outcome_signed()
     test_cf_attr_within_outcome_zero_covariance_bias()
-    print("ALL test_cf_attr_poe, signed_direct_action & within_outcome CHECKS PASSED!")
+    test_cf_attr_global_sigma_and_unannotated_only()
+    print("ALL test_cf_attr_poe, signed_direct_action, within_outcome & complementary CHECKS PASSED!")

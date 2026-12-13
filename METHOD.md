@@ -12,9 +12,9 @@ Static **On-Policy Self-Distillation (EviSD / static OPSD)** injects all gold su
 1. **Ex-Ante Perspective Lag**: Showing already-retrieved or future-hop evidence at Turn 1 encourages copying the raw multi-hop question verbatim (~100% 1st-turn copy rate) and fails to penalize redundant searches once all evidence is already covered.
 2. **No Ex-Post Feedback on Retrieval Utility**: On unannotated single-hop/open-domain queries (NQ / TriviaQA / PopQA) or Turn $\ge 2$ searches where the model actually observes retrieved documents $o_k$, ex-ante teacher guidance cannot judge whether $o_k$ causally helped or misled the next step.
 
-Our current framework (**Dual Self-Interventional EviSD**, latest zero-bias variants `frontier_cf_pos_act_k2p` / `frontier_cf_outcome_act_k2p`) addresses both orthogonally in a single bounded log-odds space:
-- **Ex-Ante (Before Seeing $o_k$) — Dynamic Frontier OPSD**: Dynamically prunes already-covered evidence, gates remaining evidence by hop reachability, and hard-penalizes searching when the evidence gap is empty. Dominates Turn 1 ($k=1$) decomposition and early-stopping.
-- **Ex-Post (After Seeing $o_k$, $k \ge 2$) — Outcome-Conditioned Direct-Action Counterfactual Attribution**: Uses the on-policy actor itself to ablate $o_k$ and measure its direct causal impact on the pure next-step action (`<search>` / `<answer>`), denoised by same-document pooling and **centered strictly within same-outcome subgroups** (`cf_center_scope=uid_k_pos_only` or `uid_k_outcome`) so that $\mathbb{E}[\operatorname{sign}(A_i)\cdot I^{\text{post}}_{i,k}\mid \text{uid}, k] \equiv 0$.
+Our current framework (**Complementary Self-Interventional EviSD**, latest Wave 3 variant `frontier_cf_comp`) addresses both on **strictly non-overlapping supervision regimes** with a single unified bounded modulation:
+- **Ex-Ante (Annotated Regime, $\mathcal{E}^* \ne \varnothing$) — Dynamic Frontier OPSD**: Dynamically prunes already-covered evidence, gates remaining evidence by hop reachability, and hard-penalizes searching when the evidence gap is empty. Owns annotated multi-hop decomposition and early-stopping without interference.
+- **Ex-Post (Unannotated Regime, $\mathcal{E}^* = \varnothing$, $k \ge 2$) — Direct-Action Counterfactual Self-Attribution**: Uses the on-policy actor itself to ablate $o_k$ and estimate the Controlled Direct Effect (CDE) on the pure next-step action (`<search>` / `<answer>`), denoised by Rao-Blackwell same-document pooling, centered strictly within winning rollouts (`cf_center_scope=uid_k_pos_only`, guaranteeing zero covariance bias), and scaled by a **single global batch std $\sigma$** (`cf_scale_scope=global`) so low-utility late turns naturally decay without hardcoding `max_k`.
 
 ---
 
@@ -41,15 +41,18 @@ Requires **zero gold answers or supporting-fact labels** (fully orthogonal to pr
 $$U^{\text{direct}}_{i,k} = \frac{1}{|a_{k+1}|}\sum_{t \in a_{k+1}}\Big[\log \pi_\theta(a_{k+1,t} \mid h_{k+1}, \text{shell}) - \log \pi_\theta(a_{k+1,t} \mid h_{k+1}^{\setminus o_k}, \text{shell})\Big]$$
 
 3. **Same-Document Pooling (`dedup_doc_u=True`)**: Within each centering group, trajectories that retrieved the exact same normalized document string (`obs_key`) have their raw $U_{i,k}$ averaged into $\hat{U}_{i,k}$. If all rollouts in a group retrieved the identical document, their centered attribution is strictly `0.0`, eliminating downstream sampling variance.
-4. **Within-Outcome Subgroup Centering + Batch-Level Step Scaling (`compute_cf_attr_log_odds`, `cf_center_scope`)**:
-   - **Critical Invariant**: When multiplying $I^{\text{post}}$ by $\operatorname{sign}(A_i)$, centering across a *mixed* `(uid, k)` group (legacy `cf_center_scope="uid_k"`) leaks a strictly positive covariance shift $\mathbb{E}[\operatorname{sign}(A_i)(\hat{U}_{i,k} - \bar{U}_{\text{uid},k})] = \operatorname{Cov}(\operatorname{sign}(A_i), \hat{U}_{i,k}) > 0$, incentivizing unnecessary $k=2$ searches on *both* correct and wrong trajectories (see Section 3, Lesson 7).
-   - To enforce **zero net search-turn bias** ($\mathbb{E}[\operatorname{sign}(A_i)\cdot I^{\text{post}}_{i,k} \mid \text{uid}, k] \equiv 0$), we center strictly within same-outcome subgroups $G$ (computed immediately after GRPO `compute_advantage`):
-     - `cf_center_scope="uid_k_outcome"`: partition each `(uid, k)` into `A_i > 0` and `A_i < 0` subgroups (`(uid, k, sign(A_i))`), centering winners only against winners and losers only against losers (skipping subgroups of size `< 2`).
-     - `cf_center_scope="uid_k_pos_only"` *(recommended cleanest default)*: center only within the winning subgroup `(uid, k, A_i > 0)` and set `I_post = 0.0` for all `A_i <= 0` rollouts. This eliminates both the covariance bias and the false-penalty risk on failed trajectories where retrieval $o_k$ was actually helpful but final answer extraction failed.
+4. **Within-Outcome Subgroup Centering + Global Batch Scaling (`compute_cf_attr_log_odds`, `cf_center_scope`, `cf_scale_scope`)**:
+   - **Zero-Bias Invariant (`cf_center_scope`)**: Centering across a *mixed* `(uid, k)` group (legacy `uid_k`) before multiplying by $\operatorname{sign}(A_i)$ leaks a strictly positive covariance shift $\operatorname{Cov}(\operatorname{sign}(A_i), \hat{U}_{i,k}) > 0$ (Lesson 7). Centering strictly within same-outcome subgroups (`uid_k_pos_only` for winning trajectories $A_i > 0$, or `uid_k_outcome` for both) guarantees $\mathbb{E}[\operatorname{sign}(A_i)\cdot I^{\text{post}}_{i,k} \mid \text{uid}, k] \equiv 0$.
+   - **Global Scale Invariant (`cf_scale_scope="global"`)**: Dividing each turn $k$ by its own per-step `step_sigma[k]` (legacy `per_step`) artificially amplifies tiny late-turn noise (`u_k3 = 0.123` stretched into `|i_k3| = 0.146 > |i_k2| = 0.130`; Lesson 8). Using a **single batch-wide standard deviation $\sigma$** across all retained $k \ge 2$ turns lets low-utility late turns decay smoothly without hardcoding any maximum turn cutoff:
 
-$$I^{\text{post}}_{i,k} = \beta_{\text{post}} \cdot \operatorname{clip}\!\left(\frac{\hat{U}_{i,k} - \bar{U}_{G}}{\sigma_k + \epsilon},\; -c,\; c\right)$$
+$$I^{\text{post}}_{i,k} = \beta_{\text{post}} \cdot \operatorname{clip}\!\left(\frac{\hat{U}_{i,k} - \bar{U}_{G}}{\sigma + \epsilon},\; -c,\; c\right)$$
 
-where $\bar{U}_{G}$ is the subgroup mean, $\sigma_k$ is the **batch-wide** standard deviation of $\hat{U}$ at search step $k$ (defaults: $\beta_{\text{post}}=0.45$, $c=3.0$, $\epsilon=10^{-6}$). $I^{\text{post}}_{i,k}$ is written **only** onto the interior query tokens of turn $k$'s `<search>...</search>` (`_query_span`).
+where $\bar{U}_{G}$ is the subgroup mean, $\sigma$ is the global batch std of $\hat{U}$ (defaults: $\beta_{\text{post}}=0.45$, $c=3.0$, $\epsilon=10^{-6}$). $I^{\text{post}}_{i,k}$ is written **only** onto the interior query tokens of turn $k$'s `<search>...</search>` (`_query_span`).
+5. **Non-Overlapping Complementary Routing (`cf_unannotated_only=True`)**:
+   - When privileged frontier annotations exist ($\mathcal{E}^* \ne \varnothing$) and already suppress a suboptimal search ($\Delta^{\text{pre}} < 0$), adding any zero-mean unsupervised proxy $I^{\text{post}}$ inside $\tanh(\beta_{\text{pre}}\Delta^{\text{pre}} + I^{\text{post}})$ strictly weakens suppression by Jensen's inequality ($\tanh$ is strictly convex on $\mathbb{R}_-$; empirically 25%–31% of winning HotpotQA turns were lifted at step 200; Lesson 8).
+   - Setting `cf_unannotated_only=True` skips annotated turns directly inside `prepare_counterfactual_pairs` (also cutting CF GPU forward compute by ~55%), yielding the clean complementary rule:
+
+$$\hat{A}_{i,k,t} = A_i + \lambda\,|A_i|\,s_{i,k,t}\cdot m_{i,k,t}, \qquad s_{i,k,t} = \begin{cases} \tanh\!\big(\beta_{\text{pre}}\,\Delta^{\text{pre}}_{i,k,t}\big) & \text{if } \mathcal{E}^* \ne \varnothing \;\text{(Ex-Ante Frontier; }-1\text{ on empty gap)} \\[4pt] \tanh\!\big(I^{\text{post}}_{i,k,t}\big)\cdot \mathbb{I}[A_i > 0,\, k \ge 2] & \text{if } \mathcal{E}^* = \varnothing \;\text{(Ex-Post Direct-Action CDE)} \end{cases}$$
 
 ### 2.3 Unified PoE Log-Odds Fusion & Four-Quadrant Causal Ordering
 
@@ -102,22 +105,37 @@ Read this before proposing new credit-assignment ideas—every dead end below wa
      $$\mathbb{E}\big[\operatorname{sign}(A_i)\cdot (\hat{U}_{i,2} - \bar{U}_{\text{uid},2})\big] = \operatorname{Cov}\big(\operatorname{sign}(A_i),\, \hat{U}_{i,2}\big) > 0$$
      In `case_study/step_100.jsonl` on NQ $k=2$, **both** `corr=True` (`+0.046`) and `corr=False` (`+0.073`) received strictly positive mean bonuses (e.g., `UID=07a7cda3...` gave all 7/7 rollouts `+0.69..+0.87` score and `+0.13..+0.18` bonus), while stopping at $k=1$ gave `0.0`. This drove the policy to abandon 1-turn answering (step 200: `0%` 1-turn on NQ, `59.9%` `max_steps_no_answer` on MuSiQue → `36.13%`), before converging at step 300 to the exact Nash equilibrium of **99% 2-turn searches across all domains** (`65.1%` verbatim duplicate queries on NQ just to harvest the free $k=2$ bonus before answering).
    - *Fix*: Within-outcome subgroup centering (`cf_center_scope="uid_k_pos_only"` or `"uid_k_outcome"`), evaluated after GRPO `compute_advantage`, guaranteeing $\mathbb{E}[\operatorname{sign}(A_i)\cdot I^{\text{post}}_{i,k}\mid \text{uid}, k] \equiv 0$ (verified by `test_cf_attr_within_outcome_zero_covariance_bias`).
-   - *Headroom Reality Check on `direct_frontier300`*: Error composition analysis on `direct_frontier300` shows duplicate-search errors account for only **2.0%–4.0%** on multi-hop domains (HotpotQA `3.7%`, 2Wiki `2.0%`, MuSiQue `4.0%`) and **5.9%–7.5%** on single-hop (NQ `7.5%`, PopQA `5.9%`), whereas **48%–75%** of multi-hop questions fail on 2+ non-duplicate searches (`wrong_2p_nodup`) and **~21%** of single-hop questions fail by stopping too early at 1 search (`wrong_1s`). Thus $k \ge 2$ ex-post attribution is a precision refinement over Frontier rather than a multi-point leap; if a clean zero-bias run still cannot beat `42.88%`, focus should pivot to scaling Frontier to 7B or bootstrapping ex-ante supervision for unannotated domains.
+   - *Headroom Reality Check on `direct_frontier300`*: Error composition analysis on `direct_frontier300` shows duplicate-search errors account for only **2.0%–4.0%** on multi-hop domains and **5.9%–7.5%** on single-hop, whereas **48%–75%** of multi-hop questions fail on 2+ non-duplicate searches (`wrong_2p_nodup`) and **~21%** of single-hop questions fail by stopping too early at 1 search (`wrong_1s`).
+8. **Wave 2 (3B & 7B) Validation + Two Remaining Micro-Bottlenecks (`step_sigma[k]` Amplification & Pre/Post Overlap)**
+   - *Verified Wins (`uid_k_pos_only` = 4/4 positive gains)*:
+     - Zero-bias `uid_k_pos_only` beat mixed `uid_k` across **every** model × config pair (`cf_signed_i_post_mean ∈ [-0.0009, +0.0002]`):
+       - **3B standalone post**: `40.56% → 41.66%` (`+1.10 pp`, beating `orig 41.09%` with zero Frontier annotations!).
+       - **3B full**: `40.71% → 42.10%` (`+1.39 pp`, beating `frontier300` on ALL 3 single-hop domains: NQ `46.95%`, TriviaQA `62.67%`, PopQA **`47.80%`** all-time 3B #1!).
+       - **7B standalone post**: `44.30% → 45.44%` (`+1.14 pp`, 6-dom **`46.35%`** all-time 7B #1, NQ **`50.14%`**, 2Wiki **`47.76%`**, cutting 7B `orig` NQ dup rate **6.4×** from `76.5%` to `11.9%`!).
+       - **7B full**: `45.70% → 45.91%` (`+0.21 pp`, **`+0.85 pp`** over `7B orig 45.06%`, MuSiQue **`21.56%`**, Bamboogle **`46.40%`**!).
+   - *Two Remaining Bottlenecks Isolated by Deep Diagnostics*:
+     1. **Late-Turn Per-Step Std Amplification**: Because `step_sigma[k]` normalized each turn independently, weak $k=3$ utility (`u_k3 = 0.123` vs `u_k2 = 0.340` on 7B; `3B |i_k3| = 0.150 > |i_k2| = 0.086`) got inflated to equal or larger modulation than $k=2$, pushing 3B into `9.9%–14.9%` MuSiQue timeouts and drifting 7B single-hop turns (`1.53 → 2.31` between steps 200 and 300). **Fix**: `cf_scale_scope="global"` (delete per-step scaling).
+     2. **Mid-Training Pre/Post Conflict on Annotated HotpotQA**: In `case_study/step_200.jsonl`, **25.0% (3B) / 31.2% (7B)** of winning HotpotQA `delta_pre < 0` turns were lifted by `I_post` (16%–20% sign-flipped positive), contributing to 3B Turn-1 copy collapse (`94%–96%`, 2Wiki `-3.25 pp`) and 7B Frontier single-hop over-rewriting (`NQ dup 33.2%`, 6-dom `45.83%` vs standalone `cf_pos 46.35%`). **Fix**: `cf_unannotated_only=True` (non-overlapping complementary routing; variant `frontier_cf_comp`).
+     3. **7B Not Yet Converged at 300 Steps**: Both 7B Wave 2 models gained **`+0.85 to +0.89 pp`** from step 200 → 300 with healthy entropy (`0.167–0.192`), motivating 400-step Wave 3 training on 7B (`frontier_cf_comp` and resumed `7B orig`).
 
 ---
 
-## 4. Benchmark Summary (Direct 3B, 51,713-Question 7-Domain Native Eval)
+## 4. Benchmark Summary (Direct 3B & 7B, 51,713-Question 7-Domain Native Eval)
 
-| Variant | 7-Dom Macro | 6-Dom (no Bamb) | NQ | TriviaQA | PopQA | HotpotQA | 2Wiki | MuSiQue | Bamboogle | Avg Searches (NQ/HP/2W) | 1st-Turn Copy (HP/2W/MS) | Status |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: | --- |
-| Search-R1 (paper GRPO) | 36.50% | — | — | — | — | — | — | — | — | — | — | Baseline |
-| `direct_orig300` | 41.09% | 42.47% | 47.09% | 62.19% | 44.50% | 42.21% | 42.47% | 16.34% | 32.80% | 2.05 / 2.08 / 2.17 | ~100% | Done |
-| `direct_post300` *(legacy stop-odds)* | 42.46% | 43.40% | 47.09% | 63.18% | 46.64% | **42.75%** | 42.17% | **18.58%** | 36.80% | — | — | Done |
-| `direct_frontier300` | **42.88%** | **43.36%** | 46.34% | 62.34% | 47.30% | 42.26% | **44.77%** | 17.17% | **40.00%** | 1.53 / 1.90 / 2.11 | 25.2 / 29.0 / 16.5% | **Current SOTA** |
-| `frontier_cf_poe300` (CF v1) | 41.32% | 43.14% | **47.15%** | **63.32%** | 46.13% | 42.47% | 43.21% | 16.55% | 30.40% | 1.53 / 1.88 / 2.05 | 99.7–100% | Done |
-| `frontier_cf_k2p_poe300` (CF v2) | 41.33% | 42.35% | 45.18% | 62.13% | 44.11% | 42.70% | 42.29% | 17.67% | 35.20% | 1.66 / 2.02 / 2.18 | 35.6 / 22.1 / 38.1% | Done |
-| `frontier_cf_signed_act_k2p300` (CF v3, mixed `uid_k`) | 40.71% | 42.02% | 45.60% | 60.63% | **47.43%** | 41.22% | 42.83% | 14.44% | 32.80% | 2.00 / 2.02 / 2.04 | 36.3 / 18.7 / 50.0% | Done *(38.68→36.13→40.71)* |
-| `frontier_cf_pos_act_k2p` / `frontier_cf_outcome_act_k2p` (CF v4, zero-bias) | *Ready* | — | — | — | — | — | — | — | — | — | — | Implemented & unit-tested |
+| Scale | Variant | 7-Dom Macro | 6-Dom (no Bamb) | NQ | TriviaQA | PopQA | HotpotQA | 2Wiki | MuSiQue | Bamboogle | Avg Searches (NQ/HP/2W) | Status |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |
+| 3B | Search-R1 (paper GRPO) | 36.50% | — | — | — | — | — | — | — | — | — | Baseline |
+| 3B | `direct_orig300` | 41.09% | 42.47% | 47.09% | 62.19% | 44.50% | 42.21% | 42.47% | 16.34% | 32.80% | 2.05 / 2.08 / 2.17 | Done |
+| 3B | `direct_frontier300` | **42.88%** | **43.36%** | 46.34% | 62.34% | 47.30% | 42.26% | **44.77%** | 17.17% | **40.00%** | 1.53 / 1.90 / 2.11 | **3B SOTA** |
+| 3B | `cf_pos_act_k2p300` (W2 post-only) | 41.66% | 42.87% | 46.40% | 62.47% | 45.70% | 42.36% | 43.30% | 16.96% | 34.40% | 1.46 / 1.89 / 2.16 | Done (H200) |
+| 3B | `frontier_cf_pos_act_k2p300` (W2) | 42.10% | 42.99% | **46.95%** | **62.67%** | **47.80%** | 41.77% | 41.52% | **17.21%** | 36.80% | 1.69 / 2.20 / 2.52 | Done (H200) |
+| 3B | `frontier_cf_comp` (W3, global $\sigma$ + unann) | *Ready* | — | — | — | — | — | — | — | — | — | Wave 3 TODO (300 steps) |
+| 7B | `orig300` (W1 baseline) | 45.06% | 45.64% | 49.20% | 64.42% | 46.79% | 46.48% | 46.97% | 19.98% | 41.60% | 2.85 / 2.99 / 3.00 | Done (Resume→400 TODO) |
+| 7B | `cf_signed_act_k2p300` (W1 mixed) | 44.30% | 44.89% | 49.72% | 65.47% | 45.97% | 46.43% | 42.57% | 19.16% | 40.80% | 2.45 / 2.85 / 2.93 | Done (H200) |
+| 7B | `frontier_cf_signed_act_k2p300` (W1 mixed) | 45.70% | 45.85% | 49.39% | 65.87% | **48.31%** | 45.29% | 46.11% | 20.11% | 44.80% | 1.74 / 2.16 / 2.41 | Done (H200) |
+| 7B | `cf_pos_act_k2p300` (W2 post-only) | 45.44% | **46.35%** | **50.14%** | **66.55%** | 47.68% | **46.58%** | **47.76%** | 19.40% | 40.00% | 2.27 / 2.39 / 2.60 | Done (H200) |
+| 7B | `frontier_cf_pos_act_k2p300` (W2) | **45.91%** | 45.83% | 48.64% | 66.18% | 46.15% | 46.08% | 46.38% | **21.56%** | **46.40%** | 2.31 / 2.47 / 2.66 | **7B SOTA** |
+| 7B | `frontier_cf_comp` (W3, global $\sigma$ + unann) | *Ready* | — | — | — | — | — | — | — | — | — | Wave 3 TODO (400 steps) |
 
 *(Full per-checkpoint progression and legacy ablations `frontier_post`, `v25_post`, `hcr`, `poe` are listed in [REPRODUCE.md](REPRODUCE.md#7-reference-benchmark-results-direct-3b-qwen25-3b-instruct).)*
 
@@ -157,10 +175,10 @@ flowchart TD
 | --- | --- | --- |
 | `verl/trainer/ppo/teacher_privilege.py` | `validate_config`, `evidence_units`, `visible_documents`, `_covered`, `_title_reachable`, `select_evidence`, `modulation_and_metrics` | CPU-only dynamic frontier masking, hop reachability gating, `empty_gap` penalty policy (`search_score_policy`) |
 | `verl/trainer/ppo/evisd_teacher.py` | `_extract_supporting_evidence`, `_extract_answer_aliases`, `build_evisd_teacher_batch` | Extracts gold evidence/answers and builds privileged teacher prompts (calling `select_evidence`) |
-| `verl/trainer/ppo/post_readiness.py` | `validate_post_config`, `_ablate_last_observation`, `prepare_counterfactual_pairs`, `build_counterfactual_batch`, `compute_cf_attr_log_odds`, `compute_cf_attr_traj_log_odds` | Counterfactual pair extraction, empty-think-shell direct-action batching, same-doc pooling, within-outcome subgroup centering (`cf_center_scope`) + batch $\sigma_k$ scaling (+ legacy stop-odds modes) |
+| `verl/trainer/ppo/post_readiness.py` | `validate_post_config`, `_ablate_last_observation`, `_row_has_supporting_evidence`, `prepare_counterfactual_pairs`, `build_counterfactual_batch`, `compute_cf_attr_log_odds`, `compute_cf_attr_traj_log_odds` | Counterfactual pair extraction (with optional `unannotated_only`), empty-think-shell direct-action batching, same-doc pooling, within-outcome subgroup centering (`cf_center_scope`) + global/per-step scaling (`cf_scale_scope`) |
 | `verl/trainer/ppo/evisd_utils.py` | `validate_pre_config`, `evisd_scores`, `apply_evisd_advantage_modulation` | Unified log-odds fusion (`beta * delta + sign(A) * post_log_odds`), single `tanh`, `empty_gap` override, `mod_mask` union |
-| `verl/trainer/ppo/evisd_ray_trainer.py` | `_compute_post_readiness` (L92–135), `_score_teacher_for_step`, `fit` deferred CF centering & fusion block (L427–555) | Orchestrates teacher forward, padded CF forward, GRPO advantage, outcome-conditioned CF centering, fused & standalone post branches, and logging |
-| `verl/trainer/config/ppo_trainer.yaml` | `algorithm.evisd`, `teacher_privilege`, `post_readiness` | Default Hydra keys (`enable_k1`, `dedup_doc_u`, `cf_direct_action`, `cf_sign_by_adv`, `cf_center_scope`, `beta_post`, `clip_post`, etc.) |
+| `verl/trainer/ppo/evisd_ray_trainer.py` | `_compute_post_readiness` (L92–140), `_score_teacher_for_step`, `fit` deferred CF centering & fusion block (L427–555) | Orchestrates teacher forward (`privilege_stats`), padded CF forward, GRPO advantage, outcome-conditioned CF centering, fused & standalone post branches, and logging |
+| `verl/trainer/config/ppo_trainer.yaml` | `algorithm.evisd`, `teacher_privilege`, `post_readiness` | Default Hydra keys (`enable_k1`, `dedup_doc_u`, `cf_direct_action`, `cf_sign_by_adv`, `cf_center_scope`, `cf_scale_scope`, `cf_unannotated_only`, `beta_post`, `clip_post`, etc.) |
 | `scripts/repro/run_direct_3b.sh` | Variant `case "$variant"` block & `--check` preflight | Portable 8-GPU launcher & zero-GPU Hydra + validator preflight |
 | `scripts/diagnose_counterfactual_tool_attr_v2.py` | `score_direct_action_counterfactual`, `score_full_response_counterfactual`, `score_stop_odds_ref` | 1-GPU offline diagnostic comparing AUC of candidate ex-post signals before spending 8-GPU training budget |
 | `tests/test_cf_attr_poe.py` | `test_ablate_last_observation`, `test_cf_attr_direct_action_and_outcome_signed`, etc. | CPU-only unit & numerical regression tests for CF attribution, BPE boundaries, and 4-quadrant sign ordering |
@@ -208,7 +226,7 @@ Use this quick checklist when modifying or extending the method:
   - `fallback_ratio`: spikes indicate entity/title matching mismatch.
 - **Ex-Post (`post_readiness/*`)**:
   - `cf_u_k1_mean` & `cf_i_post_k1_abs_mean`: must remain strictly `0.0` when `enable_k1=False`.
-  - `cf_u_k2_mean`, `cf_sigma_k2`, `cf_i_post_k2_abs_mean`: verify healthy non-collapsed, non-saturated signal scale (~0.1–0.5).
+  - `cf_u_k2_mean`, `cf_u_k3_mean`, `cf_global_sigma`, `cf_i_post_k2_abs_mean`, `cf_i_post_k3_abs_mean`: verify healthy non-collapsed, non-saturated signal scale (~0.1–0.5) and under `cf_scale_scope=global` that low-utility `k=3` naturally decays below `k=2`.
   - `cf_signed_i_post_mean`: **must stay near `0.0`** under `uid_k_pos_only` / `uid_k_outcome` (a sustained positive value indicates covariance search-inflation bias!).
   - `cf_pos_subgroup_ratio` / `cf_neg_subgroup_ratio`: fraction of `(uid, k)` groups with an active ($\ge 2$) positive/negative outcome subgroup.
   - `cf_direct_action_len_mean`: should be ~5–25 tokens (confirming scoring hits only `<search>`/`<answer>`, not long `<think>` traces).

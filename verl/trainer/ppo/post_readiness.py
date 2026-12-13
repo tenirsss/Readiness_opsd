@@ -10,6 +10,7 @@ from os.path import commonprefix
 import numpy as np
 import torch
 from verl.trainer.ppo.evisd_utils import CENTERED_PRE_MODE, HCR_PRE_MODE
+from verl.trainer.ppo.teacher_privilege import supporting_sentences
 
 DEFAULT_SHELL = "<think>\n\n</think>\n<"
 DIRECT_ACT_SHELL = "<think>\n\n</think>\n"
@@ -29,6 +30,7 @@ CF_ATTR_POE_MODE = "cf_attr_poe"
 CF_ATTR_TRAJ_POE_MODE = "cf_attr_traj_poe"
 CF_ATTR_POE_MODES = {CF_ATTR_POE_MODE, CF_ATTR_TRAJ_POE_MODE}
 CF_CENTER_SCOPES = {"uid_k", "uid_k_outcome", "uid_k_pos_only"}
+CF_SCALE_SCOPES = {"per_step", "global"}
 ADDITIVE_MODES = {ADDITIVE_MODE, REGIME_MODE}
 
 
@@ -93,6 +95,9 @@ def validate_post_config(config):
         center_scope = str(post.get("cf_center_scope", "uid_k"))
         if mode == CF_ATTR_POE_MODE and center_scope not in CF_CENTER_SCOPES:
             raise ValueError(f"{mode} requires cf_center_scope in {sorted(CF_CENTER_SCOPES)}, got {center_scope!r}")
+        scale_scope = str(post.get("cf_scale_scope", "per_step"))
+        if mode == CF_ATTR_POE_MODE and scale_scope not in CF_SCALE_SCOPES:
+            raise ValueError(f"{mode} requires cf_scale_scope in {sorted(CF_SCALE_SCOPES)}, got {scale_scope!r}")
         return
     if mode == POE_MODE:
         if config.algorithm.adv_estimator != "grpo":
@@ -865,11 +870,25 @@ def _ablate_last_observation(prompt_text: str) -> str | None:
     return prompt_text[:last.start()] + f"<{tag}></{tag}>" + prompt_text[last.end():]
 
 
+def _row_has_supporting_evidence(batch, row_idx: int, privilege_stats=None) -> bool:
+    """Return True if row_idx has gold supporting-fact evidence annotations (handled by ex-ante Frontier)."""
+    if privilege_stats is not None and row_idx < len(privilege_stats):
+        sel = privilege_stats[row_idx]
+        if sel is not None:
+            return bool(getattr(sel, "has_evidence", False))
+    metadata = batch.non_tensor_batch.get("metadata", None)
+    if metadata is None or row_idx >= len(metadata):
+        return False
+    return bool(supporting_sentences(metadata[row_idx]))
+
+
 def prepare_counterfactual_pairs(
     batch,
     tokenizer,
     enable_k1: bool = True,
     direct_action: bool = False,
+    unannotated_only: bool = False,
+    privilege_stats=None,
 ):
     """Identify valid (search turn k -> immediate next turn k+1) pairs and ablate o_k from turn k+1.
 
@@ -877,6 +896,8 @@ def prepare_counterfactual_pairs(
     (`<think>\n\n</think>\n`) and only the pure `<search>...</search>` or `<answer>...</answer>` span
     is extracted for factual vs counterfactual scoring (eliminating both think d-separation and
     think-copying novelty hacking).
+    When unannotated_only=True, search turns with gold supporting-fact evidence annotations are skipped
+    so ex-ante Dynamic Frontier and ex-post CF Attribution operate on strictly complementary regimes.
     """
     rows = batch.non_tensor_batch
     tensors = batch.batch
@@ -917,7 +938,8 @@ def prepare_counterfactual_pairs(
             if not SEARCH_MARKER.search(text):
                 continue
             traj_attempts += 1
-            if enable_k1 or traj_attempts >= 2:
+            skip_annotated = unannotated_only and _row_has_supporting_evidence(batch, i, privilege_stats)
+            if not skip_annotated and (enable_k1 or traj_attempts >= 2):
                 attempted_turns += 1
 
             match = SEARCH.search(text)
@@ -938,6 +960,8 @@ def prepare_counterfactual_pairs(
                 continue
 
             search_k += 1
+            if skip_annotated:
+                continue
             if not enable_k1 and search_k == 1:
                 continue
             next_copies = history.get(step + 1)
@@ -1089,6 +1113,7 @@ def compute_cf_attr_log_odds(
     direct_action: bool = False,
     center_scope: str = "uid_k",
     advantages: torch.Tensor | None = None,
+    scale_scope: str = "per_step",
 ):
     """Compute step-aligned ex-post counterfactual tool attribution log-odds:
         U_{i,k} = mean_{t} (log pi(target_t | h_{k+1}) - log pi(target_t | h_{k+1}^{without o_k}))
@@ -1100,10 +1125,15 @@ def compute_cf_attr_log_odds(
           - "uid_k": mixed group (uid, k) (legacy; when combined with sign(A_i), yields Cov(sign(A), U) > 0 bias)
           - "uid_k_outcome": within-outcome subgroup (uid, k, sign(A_i)), ensuring E[sign(A_i) * I_post | uid, k] = 0
           - "uid_k_pos_only": winning-outcome subgroup (uid, k, A_i > 0) only; A_i <= 0 rollouts get strictly 0.0
-        I_post[i,k] = beta_post * clip((U_eff_{i,k} - mean_group(U_eff)) / (sigma_k + eps), -clip_post, clip_post)
+        scale_scope controls the normalization denominator:
+          - "per_step": batch-wide std per search step k (step_sigma[k])
+          - "global": single batch-wide std across all retained turns (prevents amplifying low-utility late turns)
+        I_post[i,k] = beta_post * clip((U_eff_{i,k} - mean_group(U_eff)) / (sigma + eps), -clip_post, clip_post)
     """
     if center_scope not in CF_CENTER_SCOPES:
         raise ValueError(f"Unknown cf_center_scope: {center_scope!r}")
+    if scale_scope not in CF_SCALE_SCOPES:
+        raise ValueError(f"Unknown cf_scale_scope: {scale_scope!r}")
     if center_scope != "uid_k" and advantages is None:
         raise ValueError(f"cf_center_scope={center_scope!r} requires GRPO advantages tensor")
 
@@ -1230,7 +1260,8 @@ def compute_cf_attr_log_odds(
         elif grp_sign < 0:
             active_neg_uid_k.add((uid, k))
         vals = np.array([u for _, u, _ in items], dtype=np.float64)
-        z = np.clip((vals - vals.mean()) / (step_sigma[k] + GROUP_EPS), -float(clip_post), float(clip_post))
+        denom = global_std if scale_scope == "global" else step_sigma[k]
+        z = np.clip((vals - vals.mean()) / (denom + GROUP_EPS), -float(clip_post), float(clip_post))
         mods = float(beta_post) * z
         for (pair, _, osign), zv, iv in zip(items, z, mods, strict=True):
             z_abs_all.append(abs(float(zv)))
@@ -1258,6 +1289,7 @@ def compute_cf_attr_log_odds(
         "cf_u_k3_mean": mean(step_utils.get(3, [])),
         "cf_sigma_k1": float(step_sigma.get(1, 0.0)),
         "cf_sigma_k2": float(step_sigma.get(2, 0.0)),
+        "cf_global_sigma": float(global_std) if all_utils else 0.0,
         "cf_z_abs_mean": mean(z_abs_all),
         "cf_i_post_abs_mean": mean(i_abs_all),
         "cf_signed_i_post_mean": mean(signed_i_all),

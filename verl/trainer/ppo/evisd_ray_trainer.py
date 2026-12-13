@@ -89,15 +89,18 @@ from agent_system.multi_turn_rollout import adjust_batch
 class EviSDRayTrainer(RayPPOTrainer):
     """GRPO trainer that replaces broadcast credit with EviSD-modulated credit."""
 
-    def _compute_post_readiness(self, batch):
+    def _compute_post_readiness(self, batch, privilege_stats=None):
         post = self.config.post_readiness
         mode = readiness_mode(post)
         if mode in CF_ATTR_POE_MODES:
             enable_k1 = True if mode == CF_ATTR_TRAJ_POE_MODE else bool(post.get("enable_k1", True))
             dedup_doc_u = bool(post.get("dedup_doc_u", False))
             direct_action = False if mode == CF_ATTR_TRAJ_POE_MODE else bool(post.get("cf_direct_action", False))
+            unannotated_only = False if mode == CF_ATTR_TRAJ_POE_MODE else bool(post.get("cf_unannotated_only", False))
+            scale_scope = str(post.get("cf_scale_scope", "per_step"))
             pairs, attempted_turns, source_attempts = prepare_counterfactual_pairs(
                 batch, self.tokenizer, enable_k1=enable_k1, direct_action=direct_action,
+                unannotated_only=unannotated_only, privilege_stats=privilege_stats,
             )
             cf_batch = build_counterfactual_batch(batch, pairs, self.tokenizer, direct_action=direct_action)
             cf_lp = None
@@ -131,6 +134,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                 dedup_doc_u=dedup_doc_u,
                 direct_action=direct_action,
                 center_scope=center_scope,
+                scale_scope=scale_scope,
             )
         max_context = self.config.data.max_prompt_length + self.config.data.max_response_length
         traces, pair = prepare_traces(
@@ -232,6 +236,8 @@ class EviSDRayTrainer(RayPPOTrainer):
                       f"cf_direct_action={post.get('cf_direct_action', False)} "
                       f"cf_sign_by_adv={post.get('cf_sign_by_adv', False)} "
                       f"cf_center_scope={post.get('cf_center_scope', 'uid_k')} "
+                      f"cf_scale_scope={post.get('cf_scale_scope', 'per_step')} "
+                      f"cf_unannotated_only={post.get('cf_unannotated_only', False)} "
                       f"teacher={use_teacher} (actor self-interventional)")
             else:
                 _, search_id, answer_id = action_boundary(self.tokenizer, post.empty_think_shell)
@@ -376,7 +382,9 @@ class EviSDRayTrainer(RayPPOTrainer):
                     post_modulation = None
                     if use_post:
                         with _timer("post_readiness", timing_raw):
-                            post_modulation, post_metrics = self._compute_post_readiness(batch)
+                            post_modulation, post_metrics = self._compute_post_readiness(
+                                batch, privilege_stats=privilege_stats,
+                            )
                             metrics.update(post_metrics)
 
                     if self.use_critic:
@@ -447,6 +455,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                                 direct_action=bool(post_cfg.get("cf_direct_action", False)),
                                 center_scope=str(post_cfg.get("cf_center_scope", "uid_k")),
                                 advantages=base_advantages,
+                                scale_scope=str(post_cfg.get("cf_scale_scope", "per_step")),
                             )
                             metrics.update(post_metrics)
 
