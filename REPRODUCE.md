@@ -406,7 +406,18 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
       2>&1 | tee -a outputs/direct_3b/run_direct_orig_7b_resume400.log
     ```
 
-4. **[ ] *(Optional 2×2 baseline completion)* `7B frontier` (300/400 steps)**: completes the `orig / frontier / cf_pos / frontier_cf_comp` 2×2 ablation table on 7B.
+4. **[ ] `7B frontier` (400 steps + 7-domain eval `400 / 300 / 200 / 100`)** — Dynamic Frontier-only baseline on 7B (completes the full `orig / frontier / cf_pos / frontier_cf_comp` 2×2 ablation matrix on 7B with fair 300-step & 400-step comparison):
+    ```bash
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+    EVISD_MODEL=Qwen2.5-7B-Instruct \
+    EVISD_H8_PROFILE=141_fast \
+    EVISD_RETRIEVAL_THREADS=48 \
+    EVISD_RETRIEVAL_PORT=8014 \
+    EVISD_TOTAL_STEPS=400 \
+    EVISD_MAX_CKPTS=4 \
+    bash scripts/repro/run_direct_3b.sh frontier --with-retrieval \
+      2>&1 | tee outputs/direct_3b/run_direct_frontier_7b_400.log
+    ```
 
 ---
 

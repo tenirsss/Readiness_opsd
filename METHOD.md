@@ -131,6 +131,7 @@ Read this before proposing new credit-assignment ideas—every dead end below wa
 | 3B | `frontier_cf_pos_act_k2p300` (W2) | 42.10% | 42.99% | **46.95%** | **62.67%** | **47.80%** | 41.77% | 41.52% | **17.21%** | 36.80% | 1.69 / 2.20 / 2.52 | Done (H200) |
 | 3B | `frontier_cf_comp` (W3, global $\sigma$ + unann) | *Ready* | — | — | — | — | — | — | — | — | — | Wave 3 TODO (300 steps) |
 | 7B | `orig300` (W1 baseline) | 45.06% | 45.64% | 49.20% | 64.42% | 46.79% | 46.48% | 46.97% | 19.98% | 41.60% | 2.85 / 2.99 / 3.00 | Done (Resume→400 TODO) |
+| 7B | `frontier` (Ex-Ante only) | *Ready* | — | — | — | — | — | — | — | — | — | Wave 3 TODO (400 steps) |
 | 7B | `cf_signed_act_k2p300` (W1 mixed) | 44.30% | 44.89% | 49.72% | 65.47% | 45.97% | 46.43% | 42.57% | 19.16% | 40.80% | 2.45 / 2.85 / 2.93 | Done (H200) |
 | 7B | `frontier_cf_signed_act_k2p300` (W1 mixed) | 45.70% | 45.85% | 49.39% | 65.87% | **48.31%** | 45.29% | 46.11% | 20.11% | 44.80% | 1.74 / 2.16 / 2.41 | Done (H200) |
 | 7B | `cf_pos_act_k2p300` (W2 post-only) | 45.44% | **46.35%** | **50.14%** | **66.55%** | 47.68% | **46.58%** | **47.76%** | 19.40% | 40.00% | 2.27 / 2.39 / 2.60 | Done (H200) |
