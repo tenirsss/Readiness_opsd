@@ -245,6 +245,7 @@ bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --check
 | `cf_pos_act_k2p` | Standalone Zero-Bias Winner-Only CF Ablation (no Frontier) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, beta_post=0.45, clip_post=3.0` |
 | `frontier_cf_outcome_act_k2p` | Zero-Bias Both-Outcome Direct-Action CF Attribution (`(uid, k, sign(A))` subgroup centering) | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_outcome, beta_post=0.45, clip_post=3.0` |
 | `cf_pos_global` | Standalone Zero-Bias Winner-Only CF + Global $\sigma$ | `frontier=False, ..., cf_center_scope=uid_k_pos_only, cf_scale_scope=global` |
+| **`cf_comp`** | **Wave 3 Strict 2×2 Ex-Post Ablation** (static EviSD + Global-$\sigma$ Zero-Bias CF on unannotated; exact counterpart of `frontier_cf_comp` with `frontier=False`) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, cf_scale_scope=global, cf_unannotated_only=True, beta_post=0.45, clip_post=3.0` |
 | **`frontier_cf_comp`** | **Wave 3 Full Complementary EviSD** (Frontier on annotated + Global-$\sigma$ Zero-Bias CF on unannotated) | `frontier=True, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, cf_scale_scope=global, cf_unannotated_only=True, beta_post=0.45, clip_post=3.0` |
 | `cf_signed_act_k2p` | Standalone New Post Ablation (mixed `uid_k`, legacy Wave 1) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0` |
 
@@ -367,7 +368,10 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
 
 ### 8.2 Wave 3 Priority Experiment TODOs (H200 `141_fast` / H100 `80_fast`)
 
-1. **[ ] `3B frontier_cf_comp` (300 steps + 7-domain eval `300 / 200 / 100`)** — Full Complementary EviSD on 3B (`cf_center_scope=uid_k_pos_only`, `cf_scale_scope=global`, `cf_unannotated_only=True`):
+1. **[x] `3B frontier_cf_comp` (300 steps — DONE: NEW 3B SOTA `43.01%` 7-dom / `44.04%` 6-dom!)**:
+   - NQ **`48.03%`** (#1), TriviaQA `63.13%`, PopQA `47.16%`, HotpotQA `42.09%`, 2Wiki **`45.91%`** (#1, `+4.39 pp` vs W2), MuSiQue **`17.91%`** (#1 frontier), Bamboogle `36.80%`; `Valid Ans = 99.61%–100.00%`.
+
+2. **[ ] `3B cf_comp` (300 steps + 7-domain eval `300 / 200 / 100`)** — Strict 2×2 Ex-Post ablation matching `frontier_cf_comp` (`frontier=False`, `cf_center_scope=uid_k_pos_only`, `cf_scale_scope=global`, `cf_unannotated_only=True`):
     ```bash
     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
     EVISD_MODEL=Qwen2.5-3B-Instruct \
@@ -375,11 +379,17 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
     EVISD_RETRIEVAL_THREADS=48 \
     EVISD_RETRIEVAL_PORT=8014 \
     EVISD_TOTAL_STEPS=300 \
-    bash scripts/repro/run_direct_3b.sh frontier_cf_comp --with-retrieval \
-      2>&1 | tee outputs/direct_3b/run_direct_frontier_cf_comp_3b.log
+    bash scripts/repro/run_direct_3b.sh cf_comp --with-retrieval \
+      2>&1 | tee outputs/direct_3b/run_direct_cf_comp_3b.log
     ```
 
-2. **[ ] `7B frontier_cf_comp` (400 steps + 7-domain eval `400 / 300 / 200 / 100`)** — Full Complementary EviSD on 7B with 400-step budget (keep all 4 checkpoints via `EVISD_MAX_CKPTS=4`):
+3. **[ ] `7B frontier_cf_comp` (400 steps — IN PROGRESS on Node 1)** + 7-domain eval `400 / 300 / 200 / 100`.
+
+4. **[x] `7B orig` Resume `300 → 400` Steps — DONE (`44.00%` 7-dom / `44.94%` 6-dom, `-1.06 pp` degradation vs step 300, collapsed to `3.00` searches on all 7 domains!)**.
+
+5. **[ ] `7B frontier` (400 steps — IN PROGRESS on Node 3)** + 7-domain eval `400 / 300 / 200 / 100`.
+
+6. **[ ] `7B cf_comp` (400 steps + 7-domain eval `400 / 300 / 200 / 100`)** — Strict 2×2 Ex-Post ablation on 7B once a 7B node frees up:
     ```bash
     CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
     EVISD_MODEL=Qwen2.5-7B-Instruct \
@@ -388,35 +398,8 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
     EVISD_RETRIEVAL_PORT=8014 \
     EVISD_TOTAL_STEPS=400 \
     EVISD_MAX_CKPTS=4 \
-    bash scripts/repro/run_direct_3b.sh frontier_cf_comp --with-retrieval \
-      2>&1 | tee outputs/direct_3b/run_direct_frontier_cf_comp_7b_400.log
-    ```
-
-3. **[ ] `7B orig` Resume `300 → 400` Steps (+ 7-domain eval `400`)** — Fair 400-step baseline comparison against `7B frontier_cf_comp`:
-   - Point `EVISD_OUTPUT_ROOT` (or `EVISD_EXPERIMENT_NAME`) to the **exact existing Wave 1 `direct_orig_Qwen2.5-7B-Instruct` directory** containing `checkpoints/global_step_300` & `latest_checkpointed_iteration.txt` (`trainer.resume_mode=auto` automatically resumes from step 300 to step 400!):
-    ```bash
-    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    EVISD_MODEL=Qwen2.5-7B-Instruct \
-    EVISD_H8_PROFILE=141_fast \
-    EVISD_RETRIEVAL_THREADS=48 \
-    EVISD_RETRIEVAL_PORT=8014 \
-    EVISD_TOTAL_STEPS=400 \
-    EVISD_MAX_CKPTS=4 \
-    bash scripts/repro/run_direct_3b.sh orig --with-retrieval \
-      2>&1 | tee -a outputs/direct_3b/run_direct_orig_7b_resume400.log
-    ```
-
-4. **[ ] `7B frontier` (400 steps + 7-domain eval `400 / 300 / 200 / 100`)** — Dynamic Frontier-only baseline on 7B (completes the full `orig / frontier / cf_pos / frontier_cf_comp` 2×2 ablation matrix on 7B with fair 300-step & 400-step comparison):
-    ```bash
-    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    EVISD_MODEL=Qwen2.5-7B-Instruct \
-    EVISD_H8_PROFILE=141_fast \
-    EVISD_RETRIEVAL_THREADS=48 \
-    EVISD_RETRIEVAL_PORT=8014 \
-    EVISD_TOTAL_STEPS=400 \
-    EVISD_MAX_CKPTS=4 \
-    bash scripts/repro/run_direct_3b.sh frontier --with-retrieval \
-      2>&1 | tee outputs/direct_3b/run_direct_frontier_7b_400.log
+    bash scripts/repro/run_direct_3b.sh cf_comp --with-retrieval \
+      2>&1 | tee outputs/direct_3b/run_direct_cf_comp_7b_400.log
     ```
 
 ---
