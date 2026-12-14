@@ -507,9 +507,34 @@ def _make_obs_key(docids: tuple[str, ...], inner_text: str) -> str:
     return "text:" + " ".join((inner_text or "").split())
 
 
-def ablate_tool_response_span(prefix_text: str, resp_start: int, resp_end: int) -> str:
-    """Replace the target `<tool_response>...</tool_response>` block with empty tags."""
-    return prefix_text[:resp_start] + "<tool_response></tool_response>" + prefix_text[resp_end:]
+BUDGET_LINE_RE = re.compile(r"\[Budget:[^\n\]]*\]", re.IGNORECASE)
+
+
+def ablate_tool_response_span(
+    prefix_text: str,
+    resp_start: int,
+    resp_end: int,
+    *,
+    preserve_budget_line: bool = True,
+) -> str:
+    """Replace the target `<tool_response>...</tool_response>` block with empty tags.
+
+    When `preserve_budget_line=True` (default), any `[Budget: ...]` turn-countdown notice
+    embedded inside the tool response is retained so factual vs. ablated prompts differ
+    strictly in the retrieved document content and not in remaining-budget awareness.
+    """
+    inner_replacement = ""
+    if preserve_budget_line:
+        span_text = prefix_text[resp_start:resp_end]
+        budget_matches = BUDGET_LINE_RE.findall(span_text)
+        if budget_matches:
+            # Keep the last budget notice verbatim (one line per turn even for parallel tool calls)
+            inner_replacement = "\n" + budget_matches[-1].strip() + "\n"
+    return (
+        prefix_text[:resp_start]
+        + f"<tool_response>{inner_replacement}</tool_response>"
+        + prefix_text[resp_end:]
+    )
 
 
 def prepare_bcp_cf_pairs(

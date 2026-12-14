@@ -309,9 +309,35 @@ def test_wave3_zero_bias_dedup_global_sigma_and_empty_gap_override():
     assert math.isclose(new_adv_empty[0, p0_k2.action_token_indices[0]].item(), 0.8, abs_tol=1e-5)
 
 
+def test_ablate_preserves_budget_countdown_line():
+    traj = (
+        "<|im_start|>system\nYou are a search agent.<|im_end|>\n"
+        "<|im_start|>user\nWho built Valoria Tower?<|im_end|>\n"
+        '<|im_start|>assistant\n<think>First</think>\n<tool_call>{"name":"search","arguments":{"query":"q1"}}</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>[docid=D1] First doc.\n[Budget: 13/14 turns remaining]</tool_response><|im_end|>\n"
+        '<|im_start|>assistant\n<think>Second</think>\n<tool_call>{"name":"search","arguments":{"query":"q2"}}</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>[docid=D2] Secret doc content.\n[Budget: 12/14 turns remaining]</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>Done</think>\nExact Answer: Henrik Solberg<|im_end|>"
+    )
+    pairs, _ = prepare_bcp_cf_pairs(
+        [{"uid": "q_budget", "text": traj, "has_evidence": False}],
+        tokenizer=_WhitespaceTokenizer(),
+        enable_k1=False,
+        unannotated_only=True,
+    )
+    assert len(pairs) == 1
+    p = pairs[0]
+    assert "Secret doc content." in p.factual_prompt
+    assert "Secret doc content." not in p.ablated_prompt
+    assert "[Budget: 12/14 turns remaining]" in p.ablated_prompt
+    assert "[Budget: 13/14 turns remaining]" in p.ablated_prompt
+    assert "<tool_response>\n[Budget: 12/14 turns remaining]\n</tool_response>" in p.ablated_prompt
+
+
 if __name__ == "__main__":
     test_extract_visited_docids_formats()
     test_dynamic_frontier_remaining_hop_and_empty_gap()
     test_single_sequence_parser_and_cf_pairs()
     test_wave3_zero_bias_dedup_global_sigma_and_empty_gap_override()
+    test_ablate_preserves_budget_countdown_line()
     print("ALL test_bcp_credit_core CHECKS PASSED!")

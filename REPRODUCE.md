@@ -402,6 +402,19 @@ Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
       2>&1 | tee outputs/direct_3b/run_direct_cf_comp_7b_400.log
     ```
 
+### 8.3 BrowseComp-Plus (`verl 0.10.0` + `Qwen3.5`) Evidence Transfer & Credit Core
+- **Encrypted Train-Only Evidence (`680` queries, zero test-set rows, zero plaintext in Git)**:
+  - Split IDs: `scripts/bcp/splits/seed42_680_150_train_qids.txt` (`SHA256=988830b178d7e41a25453b55426a0013eefd675c00749d7cda2def8b0851fdf5`)
+  - Canary-obfuscated archive (`0.85 MB`, gzip + SHA-256 CTR + HMAC-SHA256): `scripts/bcp/artifacts/bcp_compressed_evidence_train680.jsonl.gz.enc`
+  - Unpack on the remote training cluster (outside the git repo, with bit-for-bit split verification):
+    ```bash
+    python scripts/bcp/pack_encrypted_evidence.py unpack \
+      --input scripts/bcp/artifacts/bcp_compressed_evidence_train680.jsonl.gz.enc \
+      --verify-qids /path/to/BrowseComp-Plus/data/bcp_splits/seed42_680_150/train_qids.txt \
+      --output /path/to/local_cache/bcp_compressed_evidence_train680.jsonl
+    ```
+- **Standalone Credit Core**: `scripts/bcp/bcp_credit_core.py` (tested by `tests/test_bcp_credit_core.py`, 5/5 CPU tests passing, preserving `[Budget: ...]` countdown lines during CF tool-response ablation).
+
 ---
 
 ## 9. Operational Notes & Troubleshooting
