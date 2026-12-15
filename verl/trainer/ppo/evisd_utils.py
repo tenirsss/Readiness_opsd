@@ -8,12 +8,23 @@ import torch
 LEGACY_PRE_MODE = "evisd_mult_tanh"
 CENTERED_PRE_MODE = "centered_clipped_additive"
 HCR_PRE_MODE = "hcr_token_reweight"
+DF_FKL_PRE_MODE = "df_fkl"
 
 
 def validate_pre_config(config):
     evisd = config.algorithm.get("evisd", {})
     mode = evisd.get("pre_injection_mode", LEGACY_PRE_MODE)
     if mode == LEGACY_PRE_MODE:
+        return
+    if mode == DF_FKL_PRE_MODE:
+        actor = config.actor_rollout_ref.actor
+        if evisd.get("enable") and not actor.get("use_df_fkl_loss", False):
+            raise ValueError("pre_injection_mode=df_fkl requires actor_rollout_ref.actor.use_df_fkl_loss=True")
+        coef = float(actor.get("df_fkl_coef", 0.25))
+        topk = int(evisd.get("df_fkl_topk", actor.get("df_fkl_topk", 32)))
+        max_kl = float(actor.get("df_fkl_max_kl", 10.0))
+        if not (math.isfinite(coef) and coef >= 0.0 and topk >= 1 and math.isfinite(max_kl) and max_kl > 0.0):
+            raise ValueError("df_fkl requires finite df_fkl_coef >= 0, df_fkl_topk >= 1, and df_fkl_max_kl > 0")
         return
     if mode == HCR_PRE_MODE:
         eta = float(evisd.get("hcr_eta_pre", 0.25))

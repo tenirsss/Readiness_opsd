@@ -239,6 +239,38 @@ case "$variant" in
                           post_readiness.beta_post=0.45
                           post_readiness.clip_post=3.0)
         ;;
+    df_fkl_cf)
+        pre=True; pre_weight=0.0; frontier=True; post=True
+        extra_overrides+=(algorithm.evisd.pre_injection_mode=df_fkl
+                          algorithm.evisd.df_fkl_topk="${EVISD_DF_FKL_TOPK:-32}"
+                          algorithm.evisd.df_fkl_empty_gap_cue=True
+                          algorithm.evisd.df_fkl_empty_gap_decision_only=True
+                          actor_rollout_ref.actor.use_df_fkl_loss=True
+                          actor_rollout_ref.actor.df_fkl_coef="${EVISD_DF_FKL_COEF:-0.25}"
+                          actor_rollout_ref.actor.df_fkl_topk="${EVISD_DF_FKL_TOPK:-32}"
+                          actor_rollout_ref.actor.df_fkl_max_kl=10.0
+                          post_readiness.mode=cf_attr_poe
+                          post_readiness.enable_k1=False
+                          post_readiness.dedup_doc_u=True
+                          post_readiness.cf_direct_action=True
+                          post_readiness.cf_sign_by_adv=True
+                          post_readiness.cf_center_scope=uid_k_pos_only
+                          post_readiness.cf_scale_scope=global
+                          post_readiness.cf_unannotated_only=True
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
+    df_fkl)
+        pre=True; pre_weight=0.0; frontier=True; post=False
+        extra_overrides+=(algorithm.evisd.pre_injection_mode=df_fkl
+                          algorithm.evisd.df_fkl_topk="${EVISD_DF_FKL_TOPK:-32}"
+                          algorithm.evisd.df_fkl_empty_gap_cue=True
+                          algorithm.evisd.df_fkl_empty_gap_decision_only=True
+                          actor_rollout_ref.actor.use_df_fkl_loss=True
+                          actor_rollout_ref.actor.df_fkl_coef="${EVISD_DF_FKL_COEF:-0.25}"
+                          actor_rollout_ref.actor.df_fkl_topk="${EVISD_DF_FKL_TOPK:-32}"
+                          actor_rollout_ref.actor.df_fkl_max_kl=10.0)
+        ;;
     frontier_regime_post)
         frontier=True; post=True
         extra_overrides+=(post_readiness.mode=regime_aware_additive

@@ -27,6 +27,7 @@ from verl.trainer.ppo.evisd_teacher import (
     build_evisd_teacher_batch,
     load_e5_evidence_map,
 )
+from verl.trainer.ppo.df_fkl_utils import DF_FKL_PRE_MODE, build_df_fkl_mask
 from verl.trainer.ppo.evisd_utils import (
     CENTERED_PRE_MODE,
     HCR_PRE_MODE,
@@ -160,17 +161,31 @@ class EviSDRayTrainer(RayPPOTrainer):
 
     def _score_teacher_for_step(self, batch, timing_raw, teacher_info_out, privilege_stats_out):
         if teacher_enabled(self.config):
+            evisd_cfg = self.config.algorithm.get("evisd", {})
+            df_fkl_pre = evisd_cfg.get("pre_injection_mode") == DF_FKL_PRE_MODE
             with _timer("teacher_forward", timing_raw):
-                batch.batch["teacher_log_probs"] = self._compute_teacher_log_probs(
-                    batch, teacher_info_out=teacher_info_out, privilege_stats_out=privilege_stats_out,
+                teacher_out = self._compute_teacher_log_probs(
+                    batch,
+                    teacher_info_out=teacher_info_out,
+                    privilege_stats_out=privilege_stats_out,
+                    return_topk=int(evisd_cfg.get("df_fkl_topk", 32)) if df_fkl_pre else 0,
+                    empty_gap_answer_cue=bool(evisd_cfg.get("df_fkl_empty_gap_cue", True)) if df_fkl_pre else False,
                 )
+                if isinstance(teacher_out, dict):
+                    batch.batch["teacher_log_probs"] = teacher_out["old_log_probs"]
+                    batch.batch["teacher_topk_ids"] = teacher_out["teacher_topk_ids"]
+                    batch.batch["teacher_topk_probs"] = teacher_out["teacher_topk_probs"]
+                else:
+                    batch.batch["teacher_log_probs"] = teacher_out
 
     def _compute_teacher_log_probs(
         self,
         batch: DataProto,
         teacher_info_out: list | None = None,
         privilege_stats_out: list | None = None,
-    ) -> torch.Tensor:
+        return_topk: int = 0,
+        empty_gap_answer_cue: bool = False,
+    ):
         """Re-score the sampled response under its action-aligned privileged context."""
         evisd_cfg = self.config.algorithm.get("evisd", {})
         teacher_context = evisd_cfg.get("teacher_context", "evisd")
@@ -207,8 +222,17 @@ class EviSDRayTrainer(RayPPOTrainer):
             e5_evidence_map=e5_evidence_map,
             privilege_config=self.config.get("teacher_privilege"),
             privilege_stats_out=privilege_stats_out,
+            empty_gap_answer_cue=empty_gap_answer_cue,
         )
+        if return_topk > 0:
+            teacher_batch.meta_info["return_topk"] = int(return_topk)
         teacher_output = self.actor_rollout_wg.compute_log_prob(teacher_batch)
+        if return_topk > 0:
+            return {
+                "old_log_probs": teacher_output.batch["old_log_probs"],
+                "teacher_topk_ids": teacher_output.batch["teacher_topk_ids"],
+                "teacher_topk_probs": teacher_output.batch["teacher_topk_probs"],
+            }
         return teacher_output.batch["old_log_probs"]
 
     def fit(self):
@@ -465,8 +489,30 @@ class EviSDRayTrainer(RayPPOTrainer):
                         search_score_policy = None
                         centered_pre = evisd_cfg.get("pre_injection_mode") == CENTERED_PRE_MODE
                         hcr_pre = evisd_cfg.get("pre_injection_mode") == HCR_PRE_MODE
+                        df_fkl_pre = evisd_cfg.get("pre_injection_mode") == DF_FKL_PRE_MODE
                         if use_teacher and evisd_cfg.get("enable", False):
-                            if centered_pre:
+                            if df_fkl_pre:
+                                fkl_mask, fkl_mask_metrics = build_df_fkl_mask(
+                                    batch=batch,
+                                    tokenizer=self.tokenizer,
+                                    response_mask=response_mask,
+                                    privilege_stats=privilege_stats,
+                                    include_search=evisd_cfg.get("include_search", True),
+                                    include_answer=evisd_cfg.get("include_answer", True),
+                                    empty_gap_decision_only=bool(
+                                        evisd_cfg.get("df_fkl_empty_gap_decision_only", True)
+                                    ),
+                                )
+                                batch.batch["fkl_mask"] = fkl_mask
+                                modulation_mask = fkl_mask
+                                metrics.update(fkl_mask_metrics)
+                                if use_dynamic_privilege:
+                                    _, privilege_metrics, _ = modulation_and_metrics(
+                                        privilege_stats, fkl_mask, teacher_lp, student_log_probs,
+                                        self.config.teacher_privilege.empty_gap_mode,
+                                    )
+                                    metrics.update(privilege_metrics)
+                            elif centered_pre:
                                 search_mask = build_evisd_action_mask(
                                     batch, self.tokenizer, response_mask,
                                     include_search=evisd_cfg.get("include_search", True), include_answer=False,
@@ -492,7 +538,11 @@ class EviSDRayTrainer(RayPPOTrainer):
                                 )
                                 metrics.update(privilege_metrics)
 
-                            if centered_pre:
+                            if df_fkl_pre:
+                                # DF-FKL supervises action tokens via direct Top-K Forward KL inside update_policy
+                                # (no scalar EviSD advantage modulation shell on pre-retrieval).
+                                evisd_metrics = {}
+                            elif centered_pre:
                                 batch.batch["advantages"], evisd_metrics, case = apply_centered_pre_modulation(
                                     batch, student_log_probs, teacher_lp, search_mask, answer_mask,
                                     privilege_stats, evisd_cfg,
@@ -551,7 +601,7 @@ class EviSDRayTrainer(RayPPOTrainer):
 
                         if use_post:
                             if post_mode in {POE_MODE, *CF_ATTR_POE_MODES}:
-                                if not (use_teacher and evisd_cfg.get("enable", False)):
+                                if (not (use_teacher and evisd_cfg.get("enable", False))) or df_fkl_pre:
                                     eff_post = post_modulation.to(device=base_advantages.device, dtype=base_advantages.dtype)
                                     if post_mode in CF_ATTR_POE_MODES and self.config.post_readiness.get("cf_sign_by_adv", False):
                                         eff_post = torch.sign(base_advantages) * eff_post

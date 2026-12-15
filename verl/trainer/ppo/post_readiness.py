@@ -9,7 +9,7 @@ from os.path import commonprefix
 
 import numpy as np
 import torch
-from verl.trainer.ppo.evisd_utils import CENTERED_PRE_MODE, HCR_PRE_MODE
+from verl.trainer.ppo.evisd_utils import CENTERED_PRE_MODE, DF_FKL_PRE_MODE, HCR_PRE_MODE
 from verl.trainer.ppo.teacher_privilege import supporting_sentences
 
 DEFAULT_SHELL = "<think>\n\n</think>\n<"
@@ -70,6 +70,9 @@ def teacher_enabled(config):
         return bool(evisd.get("enable") and evisd.get("enable_teacher", True) and evisd.pre_alpha != 0)
     if mode == HCR_PRE_MODE:
         return bool(evisd.get("enable") and evisd.get("enable_teacher", True) and float(evisd.get("hcr_eta_pre", 0.25)) != 0)
+    if mode == DF_FKL_PRE_MODE:
+        actor = config.actor_rollout_ref.get("actor", {})
+        return bool(evisd.get("enable") and evisd.get("enable_teacher", True) and actor.get("use_df_fkl_loss", False))
     return pre_weight(config) != 0
 
 

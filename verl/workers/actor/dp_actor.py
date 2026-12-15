@@ -73,13 +73,34 @@ class DataParallelPPOActor(BasePPOActor):
         )
         self.device_name = get_device_name()
 
-    def _forward_micro_batch(self, micro_batch, temperature, calculate_entropy=False) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _forward_micro_batch(
+        self,
+        micro_batch,
+        temperature,
+        calculate_entropy=False,
+        return_topk: int = 0,
+        compute_df_fkl: bool = False,
+        df_fkl_max_kl: float = 10.0,
+        fkl_response_mask: torch.Tensor | None = None,
+    ):
         """
         Returns:
-            entropy: # (bs, response_len)
-            log_probs: # (bs, response_len)
+            Default: `(entropy, log_probs)` with shape `(bs, response_len)`.
+            When `return_topk > 0`: `(entropy, log_probs, topk_ids, topk_probs)` with top-K shapes `(bs, response_len, K)`.
+            When `compute_df_fkl=True`: `(entropy, log_probs, fkl_loss, fkl_metrics)`.
         """
+        if (return_topk > 0 or compute_df_fkl) and self.use_fused_kernels:
+            raise NotImplementedError("DF-FKL top-K extraction/loss requires use_fused_kernels=False")
+        if compute_df_fkl and self.use_ulysses_sp:
+            raise NotImplementedError("DF-FKL loss currently requires ulysses_sequence_parallel_size == 1")
+        if return_topk > 0 or compute_df_fkl:
+            from verl.trainer.ppo.df_fkl_utils import compute_topk_forward_kl_loss, extract_topk_teacher_dist
+
         response_length = micro_batch["responses"].size(-1)
+        topk_ids = None
+        topk_probs = None
+        fkl_loss = None
+        fkl_metrics = None
         multi_modal_inputs = {}
         if "multi_modal_inputs" in micro_batch:
             for key in micro_batch["multi_modal_inputs"][0].keys():
@@ -155,7 +176,7 @@ class DataParallelPPOActor(BasePPOActor):
 
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     inplace_backward = True
-                    if calculate_entropy:
+                    if calculate_entropy or return_topk > 0 or compute_df_fkl:
                         inplace_backward = False
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
@@ -166,6 +187,27 @@ class DataParallelPPOActor(BasePPOActor):
                     # compute entropy
                     if calculate_entropy:
                         entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
+
+                    if return_topk > 0:
+                        topk_ids_rmpad, topk_probs_rmpad = extract_topk_teacher_dist(logits_rmpad, return_topk)
+
+                    if compute_df_fkl:
+                        resp_mask_eff = (
+                            fkl_response_mask
+                            if fkl_response_mask is not None
+                            else attention_mask[:, -response_length:]
+                        )
+                        fkl_loss, fkl_metrics = compute_topk_forward_kl_loss(
+                            logits=logits_rmpad,
+                            teacher_topk_ids=micro_batch["teacher_topk_ids"],
+                            teacher_topk_probs=micro_batch["teacher_topk_probs"],
+                            fkl_mask=micro_batch["fkl_mask"],
+                            response_mask=resp_mask_eff,
+                            indices=indices,
+                            batch_size=batch_size,
+                            seqlen=seqlen,
+                            max_kl_per_token=df_fkl_max_kl,
+                        )
 
                 # gather log_prob if sp > 1
                 if self.use_ulysses_sp:
@@ -179,6 +221,19 @@ class DataParallelPPOActor(BasePPOActor):
                     if calculate_entropy:
                         entropy_rmpad = gather_outpus_and_unpad(
                             entropy_rmpad,
+                            gather_dim=0,
+                            unpad_dim=0,
+                            padding_size=pad_size,
+                        )
+                    if return_topk > 0:
+                        topk_ids_rmpad = gather_outpus_and_unpad(
+                            topk_ids_rmpad,
+                            gather_dim=0,
+                            unpad_dim=0,
+                            padding_size=pad_size,
+                        )
+                        topk_probs_rmpad = gather_outpus_and_unpad(
+                            topk_probs_rmpad,
                             gather_dim=0,
                             unpad_dim=0,
                             padding_size=pad_size,
@@ -197,6 +252,21 @@ class DataParallelPPOActor(BasePPOActor):
                     batch=batch_size,
                     seqlen=seqlen,
                 )
+                if return_topk > 0:
+                    full_topk_ids = pad_input(
+                        hidden_states=topk_ids_rmpad,
+                        indices=indices,
+                        batch=batch_size,
+                        seqlen=seqlen,
+                    )
+                    full_topk_probs = pad_input(
+                        hidden_states=topk_probs_rmpad,
+                        indices=indices,
+                        batch=batch_size,
+                        seqlen=seqlen,
+                    )
+                    topk_ids = full_topk_ids[:, -response_length - 1 : -1, :]
+                    topk_probs = full_topk_probs[:, -response_length - 1 : -1, :]
 
                 # only return response part:
                 if calculate_entropy:
@@ -228,7 +298,27 @@ class DataParallelPPOActor(BasePPOActor):
                     log_probs = logprobs_from_logits(logits, micro_batch["responses"])
                     if calculate_entropy:
                         entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
+                    if return_topk > 0:
+                        topk_ids, topk_probs = extract_topk_teacher_dist(logits, return_topk)
+                    if compute_df_fkl:
+                        resp_mask_eff = (
+                            fkl_response_mask
+                            if fkl_response_mask is not None
+                            else attention_mask[:, -response_length:]
+                        )
+                        fkl_loss, fkl_metrics = compute_topk_forward_kl_loss(
+                            logits=logits,
+                            teacher_topk_ids=micro_batch["teacher_topk_ids"],
+                            teacher_topk_probs=micro_batch["teacher_topk_probs"],
+                            fkl_mask=micro_batch["fkl_mask"],
+                            response_mask=resp_mask_eff,
+                            max_kl_per_token=df_fkl_max_kl,
+                        )
 
+            if return_topk > 0:
+                return entropy, log_probs, topk_ids, topk_probs
+            if compute_df_fkl:
+                return entropy, log_probs, fkl_loss, fkl_metrics
             return entropy, log_probs
 
     def _optimizer_step(self):
@@ -274,6 +364,7 @@ class DataParallelPPOActor(BasePPOActor):
         micro_batch_size = data.meta_info["micro_batch_size"]
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         use_dynamic_bsz = data.meta_info["use_dynamic_bsz"]
+        return_topk = int(data.meta_info.get("return_topk", 0))
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
         batch = data.select(batch_keys=select_keys).batch
@@ -292,11 +383,22 @@ class DataParallelPPOActor(BasePPOActor):
 
         log_probs_lst = []
         entropy_lst = []
+        topk_ids_lst = []
+        topk_probs_lst = []
         for micro_batch in micro_batches:
             if isinstance(micro_batch, DataProto):
                 micro_batch = {**micro_batch.batch, **micro_batch.non_tensor_batch}
             with torch.no_grad():
-                entropy, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature, calculate_entropy=calculate_entropy)
+                if return_topk > 0:
+                    entropy, log_probs, tk_ids, tk_probs = self._forward_micro_batch(
+                        micro_batch, temperature=temperature, calculate_entropy=calculate_entropy, return_topk=return_topk
+                    )
+                    topk_ids_lst.append(tk_ids)
+                    topk_probs_lst.append(tk_probs)
+                else:
+                    entropy, log_probs = self._forward_micro_batch(
+                        micro_batch, temperature=temperature, calculate_entropy=calculate_entropy
+                    )
             log_probs_lst.append(log_probs)
             if calculate_entropy:
                 entropy_lst.append(entropy)
@@ -305,12 +407,21 @@ class DataParallelPPOActor(BasePPOActor):
         entropys = None
         if calculate_entropy:
             entropys = torch.concat(entropy_lst, dim=0)
+        topk_ids = torch.concat(topk_ids_lst, dim=0) if return_topk > 0 else None
+        topk_probs = torch.concat(topk_probs_lst, dim=0) if return_topk > 0 else None
         if use_dynamic_bsz:
             indices = list(itertools.chain.from_iterable(indices))
             assert len(indices) == log_probs.size(0), f"{len(indices)} vs. {log_probs.size()}"
             revert_indices = torch.tensor(get_reverse_idx(indices), dtype=torch.long)
             log_probs = log_probs[revert_indices]
+            if entropys is not None:
+                entropys = entropys[revert_indices]
+            if return_topk > 0:
+                topk_ids = topk_ids[revert_indices]
+                topk_probs = topk_probs[revert_indices]
 
+        if return_topk > 0:
+            return log_probs, entropys, topk_ids, topk_probs
         return log_probs, entropys
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
@@ -328,6 +439,9 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("ref_log_prob")
         if self.config.get("use_sdl_loss", False) or self.config.get("use_sdar_loss", False):
             select_keys.append("teacher_log_probs")
+        use_df_fkl = bool(self.config.get("use_df_fkl_loss", False))
+        if use_df_fkl:
+            select_keys.extend(["teacher_topk_ids", "teacher_topk_probs", "fkl_mask"])
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -387,7 +501,19 @@ class DataParallelPPOActor(BasePPOActor):
                     calculate_entropy = False
                     if entropy_coeff != 0:
                         calculate_entropy = True
-                    entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy)
+                    if use_df_fkl:
+                        entropy, log_prob, df_fkl_loss, df_fkl_metrics = self._forward_micro_batch(
+                            micro_batch=data,
+                            temperature=temperature,
+                            calculate_entropy=calculate_entropy,
+                            compute_df_fkl=True,
+                            df_fkl_max_kl=float(self.config.get("df_fkl_max_kl", 10.0)),
+                            fkl_response_mask=response_mask,
+                        )
+                    else:
+                        entropy, log_prob = self._forward_micro_batch(
+                            micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy
+                        )
                     
                     loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
                     if loss_mode == "vanilla":
@@ -457,6 +583,11 @@ class DataParallelPPOActor(BasePPOActor):
                         policy_loss = policy_loss + sdar_loss * sdar_coef
                         metrics.update(sdar_metrics)
                         metrics["sdar/coef"] = sdar_coef
+
+                    if use_df_fkl:
+                        df_fkl_coef = float(self.config.get("df_fkl_coef", 0.25))
+                        policy_loss = policy_loss + df_fkl_loss * df_fkl_coef
+                        append_to_dict(metrics, {**df_fkl_metrics, "df_fkl/coef": df_fkl_coef})
 
 
                     if self.config.use_dynamic_bsz:

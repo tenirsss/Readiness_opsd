@@ -405,6 +405,7 @@ def build_evisd_teacher_batch(
     e5_evidence_map: dict | None = None,
     privilege_config=None,
     privilege_stats_out: list | None = None,
+    empty_gap_answer_cue: bool = False,
 ):
     """
     Build action-aligned privileged contexts for teacher re-scoring.
@@ -504,6 +505,20 @@ def build_evisd_teacher_batch(
                 # Evidence-conditioned teacher view for a search action.
                 privileged_prefix = (
                     f"[Privileged Hint]\nGolden Evidence:\n{supporting_evidence}\n\n"
+                )
+            elif (
+                action_type == "search"
+                and empty_gap_answer_cue
+                and selection is not None
+                and selection.empty_gap
+            ):
+                # All supporting evidence is already in the retrieved context; cue teacher
+                # to stop searching and answer directly so Forward KL shifts `<search>` -> `<answer>`.
+                privileged_prefix = (
+                    "[Privileged Hint]\n"
+                    "All supporting evidence is already present in the retrieved documents. "
+                    "Stop searching and output the final answer directly.\n"
+                    f"Golden Answers:\n{answer_aliases}\n\n"
                 )
             elif action_type == "answer":
                 # Golden-answer-conditioned teacher view for an answer action.

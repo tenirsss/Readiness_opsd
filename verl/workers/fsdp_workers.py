@@ -688,12 +688,25 @@ class ActorRolloutRefWorker(Worker):
         data.meta_info["use_dynamic_bsz"] = self.config.rollout.log_prob_use_dynamic_bsz
         data.meta_info["temperature"] = self.config.rollout.temperature
         # perform recompute log_prob
+        return_topk = int(data.meta_info.get("return_topk", 0))
         with self.ulysses_sharding_manager:
             data = self.ulysses_sharding_manager.preprocess_data(data)
             with adapter_ctx:
-                output, entropys = self.actor.compute_log_prob(data=data, calculate_entropy=True)
+                if return_topk > 0:
+                    output, entropys, teacher_topk_ids, teacher_topk_probs = self.actor.compute_log_prob(
+                        data=data, calculate_entropy=True
+                    )
+                    out_tensors = {
+                        "old_log_probs": output,
+                        "entropys": entropys,
+                        "teacher_topk_ids": teacher_topk_ids,
+                        "teacher_topk_probs": teacher_topk_probs,
+                    }
+                else:
+                    output, entropys = self.actor.compute_log_prob(data=data, calculate_entropy=True)
+                    out_tensors = {"old_log_probs": output, "entropys": entropys}
             output = DataProto.from_dict(
-                tensors={"old_log_probs": output, "entropys": entropys},
+                tensors=out_tensors,
                 meta_info={"temperature": self.config.rollout.temperature},
             )
             output = self.ulysses_sharding_manager.postprocess_data(output)
