@@ -440,8 +440,14 @@ class DataParallelPPOActor(BasePPOActor):
         if self.config.get("use_sdl_loss", False) or self.config.get("use_sdar_loss", False):
             select_keys.append("teacher_log_probs")
         use_df_fkl = bool(self.config.get("use_df_fkl_loss", False))
+        df_fkl_mode = str(self.config.get("df_fkl_mode", "fkl"))
         if use_df_fkl:
-            select_keys.extend(["teacher_topk_ids", "teacher_topk_probs", "fkl_mask"])
+            if df_fkl_mode == "rkl":
+                if "teacher_log_probs" not in select_keys:
+                    select_keys.append("teacher_log_probs")
+                select_keys.append("fkl_mask")
+            else:
+                select_keys.extend(["teacher_topk_ids", "teacher_topk_probs", "fkl_mask"])
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -501,7 +507,7 @@ class DataParallelPPOActor(BasePPOActor):
                     calculate_entropy = False
                     if entropy_coeff != 0:
                         calculate_entropy = True
-                    if use_df_fkl:
+                    if use_df_fkl and df_fkl_mode == "fkl":
                         entropy, log_prob, df_fkl_loss, df_fkl_metrics = self._forward_micro_batch(
                             micro_batch=data,
                             temperature=temperature,
@@ -514,6 +520,15 @@ class DataParallelPPOActor(BasePPOActor):
                         entropy, log_prob = self._forward_micro_batch(
                             micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy
                         )
+                        if use_df_fkl and df_fkl_mode == "rkl":
+                            from verl.trainer.ppo.df_fkl_utils import compute_onpolicy_reverse_kl_loss
+                            df_fkl_loss, df_fkl_metrics = compute_onpolicy_reverse_kl_loss(
+                                student_log_probs=log_prob,
+                                teacher_log_probs=data["teacher_log_probs"],
+                                fkl_mask=data["fkl_mask"],
+                                response_mask=response_mask,
+                                max_gap=float(self.config.get("df_fkl_max_kl", 5.0)),
+                            )
                     
                     loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
                     if loss_mode == "vanilla":

@@ -58,8 +58,9 @@ actor_rollout_ref:
     use_invalid_action_penalty: True
     invalid_action_penalty_coef: 0.1
     use_kl_loss: False # True for GRPO
-    use_df_fkl_loss: False # Dynamic Frontier Top-K Forward KL distillation on action tokens
-    df_fkl_coef: 0.25 # weight of DF-FKL loss (normalized by response_mask.sum())
+    use_df_fkl_loss: False # Dynamic Frontier KL self-distillation on action tokens
+    df_fkl_mode: fkl # "fkl" (Top-K Forward KL) or "rkl" (mode-seeking on-policy Reverse KL)
+    df_fkl_coef: 0.25 # weight of DF-KL loss (normalized by response_mask.sum())
     df_fkl_topk: 32 # number of top-K teacher tokens cached per action position
     df_fkl_max_kl: 10.0 # per-token KL safety clamp in nats
     use_torch_compile: True # False to disable torch compile
@@ -268,6 +269,7 @@ algorithm:
     df_fkl_topk: 32
     df_fkl_empty_gap_cue: True
     df_fkl_empty_gap_decision_only: True
+    df_fkl_positive_only: False
     lambda: 0.2  # maximum correction relative to the outcome-derived advantage
     beta: 1.5  # sensitivity of the bounded teacher-student contrast
     teacher_context: evisd  # evidence for search; golden answers for answer

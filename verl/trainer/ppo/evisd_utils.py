@@ -20,6 +20,9 @@ def validate_pre_config(config):
         actor = config.actor_rollout_ref.actor
         if evisd.get("enable") and not actor.get("use_df_fkl_loss", False):
             raise ValueError("pre_injection_mode=df_fkl requires actor_rollout_ref.actor.use_df_fkl_loss=True")
+        df_mode = str(actor.get("df_fkl_mode", "fkl"))
+        if df_mode not in {"fkl", "rkl"}:
+            raise ValueError(f"Unknown actor.df_fkl_mode: {df_mode!r}; expected 'fkl' or 'rkl'")
         coef = float(actor.get("df_fkl_coef", 0.25))
         topk = int(evisd.get("df_fkl_topk", actor.get("df_fkl_topk", 32)))
         max_kl = float(actor.get("df_fkl_max_kl", 10.0))

@@ -15,6 +15,7 @@ from verl import DataProto
 from verl.trainer.ppo.df_fkl_utils import (
     DF_FKL_PRE_MODE,
     build_df_fkl_mask,
+    compute_onpolicy_reverse_kl_loss,
     compute_topk_forward_kl_loss,
     extract_topk_teacher_dist,
 )
@@ -365,6 +366,76 @@ def test_config_validation_df_fkl_and_cf_comp():
     validate_post_config(cfg)
     assert teacher_enabled(cfg) is True
 
+    # Also verify rkl mode validation
+    cfg.actor_rollout_ref.actor.df_fkl_mode = "rkl"
+    cfg.actor_rollout_ref.actor.df_fkl_coef = 0.05
+    validate_pre_config(cfg)
+    validate_post_config(cfg)
+
+
+def test_onpolicy_reverse_kl_direction_bounds_and_rkl_actor():
+    # Token 0: teacher (-0.2) > student (-2.0) -> gradient descent must INCREASE student_lp
+    # Token 1: teacher (-3.0) < student (-0.5) -> gradient descent must DECREASE student_lp
+    # Token 2: extreme gap (-50 vs -0.1) -> gradient magnitude strictly capped at max_gap=5.0 / resp_denom
+    s_lp = torch.tensor([[-2.0, -0.5, -0.1, -1.0]], requires_grad=True)
+    t_lp = torch.tensor([[-0.2, -3.0, -50.0, -1.0]])
+    fkl_m = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
+    resp_m = torch.ones((1, 4))
+
+    loss, metrics = compute_onpolicy_reverse_kl_loss(s_lp, t_lp, fkl_m, resp_m, max_gap=5.0)
+    loss.backward()
+    g = s_lp.grad[0]
+    # Descent moves in -g direction:
+    assert g[0].item() < 0.0, f"Expected negative grad (push UP) when teacher > student, got {g[0].item()}"
+    assert g[1].item() > 0.0, f"Expected positive grad (push DOWN) when teacher < student, got {g[1].item()}"
+    assert math.isclose(g[2].item(), 5.0 / 4.0, abs_tol=1e-6), f"Expected capped grad 5/4, got {g[2].item()}"
+    assert g[3].item() == 0.0, "Masked-out token must have exact zero grad"
+    assert math.isclose(metrics["df_fkl/active_token_ratio"], 0.75, abs_tol=1e-6)
+
+    # Zero active mask safety
+    s_z = torch.randn(2, 3, requires_grad=True)
+    loss_z, m_z = compute_onpolicy_reverse_kl_loss(s_z, torch.zeros(2, 3), torch.zeros(2, 3), torch.ones(2, 3))
+    loss_z.backward()
+    assert loss_z.item() == 0.0 and torch.all(s_z.grad == 0.0) and m_z["df_fkl/loss"] == 0.0
+
+
+def test_positive_only_mask_gating_keeps_empty_gap():
+    tok = _CharPieceTokenizer()
+    seqs = [
+        "<think>A</think>\n<search>who directed A</search>",  # row 0: EM=1 annotated search -> KEEP
+        "<think>A</think>\n<search>who directed A</search>",  # row 1: EM=0 annotated search -> SKIP
+        "<think>A</think>\n<search>who directed B</search>",  # row 2: EM=0 empty_gap search -> KEEP decision token!
+        "<think>A</think>\n<answer>B</answer>",               # row 3: EM=1 answer -> KEEP
+        "<think>A</think>\n<answer>A</answer>",               # row 4: EM=0 answer -> SKIP (no prefix clash!)
+    ]
+    enc = [tok.encode(s) for s in seqs]
+    max_r = max(len(x) for x in enc)
+    resp_t = torch.zeros((5, max_r), dtype=torch.long)
+    resp_m = torch.zeros((5, max_r), dtype=torch.long)
+    for i, r in enumerate(enc):
+        resp_t[i, : len(r)] = torch.tensor(r)
+        resp_m[i, : len(r)] = 1
+
+    batch = DataProto.from_dict(
+        tensors={"responses": resp_t, "response_mask": resp_m},
+        non_tensors={"episode_rewards": np.array([1.0, 0.0, 0.0, 1.0, 0.0], dtype=object)},
+    )
+    priv = [
+        Selection("- Film A", 1.0, 1.0, 1.0, False, False, False, 0, has_evidence=True),
+        Selection("- Film A", 1.0, 1.0, 1.0, False, False, False, 0, has_evidence=True),
+        Selection("", 0.0, 0.0, 0.0, True, False, False, 1, has_evidence=True),
+        None,
+        None,
+    ]
+    fkl_m, metrics = build_df_fkl_mask(batch, tok, resp_m, priv, empty_gap_decision_only=True, positive_only=True)
+    assert fkl_m[0].sum().item() > 1
+    assert fkl_m[1].sum().item() == 0
+    assert fkl_m[2].sum().item() == 1
+    assert fkl_m[3].sum().item() >= 1
+    assert fkl_m[4].sum().item() == 0
+    assert metrics["df_fkl/skipped_neg_rows"] == 2.0
+    assert metrics["df_fkl/empty_gap_rows"] == 1.0
+
 
 if __name__ == "__main__":
     test_topk_fkl_exact_math_and_autograd()
@@ -373,4 +444,6 @@ if __name__ == "__main__":
     test_build_df_fkl_mask_routing_and_empty_gap_cue()
     test_all_wrong_zero_adv_still_gets_constructive_fkl_gradient()
     test_config_validation_df_fkl_and_cf_comp()
+    test_onpolicy_reverse_kl_direction_bounds_and_rkl_actor()
+    test_positive_only_mask_gating_keeps_empty_gap()
     print("ALL test_df_fkl CHECKS PASSED!")

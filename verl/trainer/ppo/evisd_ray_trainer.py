@@ -163,12 +163,14 @@ class EviSDRayTrainer(RayPPOTrainer):
         if teacher_enabled(self.config):
             evisd_cfg = self.config.algorithm.get("evisd", {})
             df_fkl_pre = evisd_cfg.get("pre_injection_mode") == DF_FKL_PRE_MODE
+            df_fkl_mode = str(self.config.actor_rollout_ref.actor.get("df_fkl_mode", "fkl"))
+            need_topk = df_fkl_pre and df_fkl_mode == "fkl"
             with _timer("teacher_forward", timing_raw):
                 teacher_out = self._compute_teacher_log_probs(
                     batch,
                     teacher_info_out=teacher_info_out,
                     privilege_stats_out=privilege_stats_out,
-                    return_topk=int(evisd_cfg.get("df_fkl_topk", 32)) if df_fkl_pre else 0,
+                    return_topk=int(evisd_cfg.get("df_fkl_topk", 32)) if need_topk else 0,
                     empty_gap_answer_cue=bool(evisd_cfg.get("df_fkl_empty_gap_cue", True)) if df_fkl_pre else False,
                 )
                 if isinstance(teacher_out, dict):
@@ -502,6 +504,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                                     empty_gap_decision_only=bool(
                                         evisd_cfg.get("df_fkl_empty_gap_decision_only", True)
                                     ),
+                                    positive_only=bool(evisd_cfg.get("df_fkl_positive_only", False)),
                                 )
                                 batch.batch["fkl_mask"] = fkl_mask
                                 modulation_mask = fkl_mask

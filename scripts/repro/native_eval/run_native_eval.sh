@@ -55,7 +55,7 @@ declare -A models=() actors=()
 names=()
 report_names=()
 
-for variant in orig frontier post frontier_post frontier_v25_post frontier_hcr frontier_poe frontier_cf_poe frontier_cf_traj_poe frontier_cf_k2p_poe frontier_cf_signed_act_k2p cf_signed_act_k2p frontier_cf_pos_act_k2p cf_pos_act_k2p frontier_cf_outcome_act_k2p cf_pos_global frontier_cf_comp cf_comp df_fkl_cf df_fkl frontier_regime_post frontier_v3_unified_additive grpo_regime_post grpo_base; do
+for variant in orig frontier post frontier_post frontier_v25_post frontier_hcr frontier_poe frontier_cf_poe frontier_cf_traj_poe frontier_cf_k2p_poe frontier_cf_signed_act_k2p cf_signed_act_k2p frontier_cf_pos_act_k2p cf_pos_act_k2p frontier_cf_outcome_act_k2p cf_pos_global frontier_cf_comp cf_comp df_fkl_cf df_fkl df_rkl_cf df_fkl_pos_cf frontier_regime_post frontier_v3_unified_additive grpo_regime_post grpo_base; do
     for step in 100 200 300 400; do
         cname="direct_${variant}${step}"
         report_names+=("$cname")
