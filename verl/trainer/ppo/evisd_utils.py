@@ -48,10 +48,17 @@ def validate_pre_config(config):
                  privilege.get("enable_remaining_mask") and privilege.get("empty_gap_mode") == "penalize")):
         raise ValueError("Centered additive EviSD requires action-only remaining-evidence masking with penalize")
 
-def evisd_scores(delta, beta, search_score_policy=None, post_log_odds=None):
-    joint = beta * delta
+def evisd_scores(delta, beta, search_score_policy=None, post_log_odds=None, silence_gate_tau: float = 0.0):
+    a = beta * delta
     if post_log_odds is not None:
-        joint = joint + post_log_odds.to(device=joint.device, dtype=joint.dtype)
+        post = post_log_odds.to(device=a.device, dtype=a.dtype)
+        if silence_gate_tau > 0.0:
+            gate = torch.exp(-a.abs().float() / float(silence_gate_tau)).to(dtype=a.dtype)
+            joint = a + gate * post
+        else:
+            joint = a + post
+    else:
+        joint = a
     scores = torch.tanh(joint)
     if search_score_policy is None:
         return scores
@@ -75,6 +82,7 @@ def apply_evisd_advantage_modulation(
     search_score_policy: torch.Tensor | None = None,
     post_log_odds: torch.Tensor | None = None,
     sign_post_by_adv: bool = False,
+    silence_gate_tau: float = 0.0,
 ) -> tuple[torch.Tensor, dict] | tuple[torch.Tensor, dict, dict]:
     """
     Apply EviSD's bounded correction to outcome-derived GRPO credit.
@@ -82,7 +90,10 @@ def apply_evisd_advantage_modulation(
     delta_t = stop_grad(log p_teacher - log p_student)
     When post_log_odds is provided (PoE Log-Ratio Fusion), both log-ratios are
     summed in log-space before the single bounded tanh:
-        A_hat_t = A_t + lambda * |A_t| * tanh(beta * delta_t + post_log_odds_t) * mask_t
+        A_hat_t = A_t + lambda * |A_t| * tanh(beta * delta_t + g_t * post_log_odds_t) * mask_t
+    where g_t = exp(-|beta * delta_t| / silence_gate_tau) when silence_gate_tau > 0 (Oracle
+    Silence Gating: unannotated tokens with delta_t = 0 get g_t = 1, strong oracle tokens get
+    g_t -> 0, and uncertain tokens smoothly tie-break), else g_t = 1.
     """
     student_log_probs = student_log_probs.detach()
     teacher_log_probs = teacher_log_probs.detach()
@@ -105,7 +116,13 @@ def apply_evisd_advantage_modulation(
             mod_mask = torch.maximum(mod_mask, post_mask)
         effective_mask = response_mask * mod_mask
 
-    evisd_score = evisd_scores(delta, beta, search_score_policy, post_log_odds=effective_post_log_odds)
+    evisd_score = evisd_scores(
+        delta,
+        beta,
+        search_score_policy,
+        post_log_odds=effective_post_log_odds,
+        silence_gate_tau=silence_gate_tau,
+    )
     evisd_bonus = evisd_lambda * advantages.abs() * evisd_score * effective_mask
     new_advantages = torch.nan_to_num(
         (advantages + evisd_bonus) * response_mask,
@@ -127,6 +144,18 @@ def apply_evisd_advantage_modulation(
             "evisd/lambda": evisd_lambda,
             "evisd/beta": beta,
         }
+        if silence_gate_tau > 0.0 and effective_post_log_odds is not None:
+            post_active = (effective_post_log_odds.to(device=response_mask.device) != 0) & response_mask.bool()
+            a_abs = (beta * delta).abs().float()
+            gate = torch.exp(-a_abs / float(silence_gate_tau))
+            metrics["evisd/silence_gate_tau"] = float(silence_gate_tau)
+            metrics["evisd/silence_gate_mean"] = (
+                gate[post_active].mean().item() if post_active.any() else 0.0
+            )
+            overlap_active = post_active & (a_abs > 1e-4)
+            metrics["evisd/silence_gate_overlap_mean"] = (
+                gate[overlap_active].mean().item() if overlap_active.any() else 0.0
+            )
 
     if return_intermediates:
         intermediates = {

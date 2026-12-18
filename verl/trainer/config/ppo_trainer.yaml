@@ -308,6 +308,7 @@ post_readiness:
   cf_center_scope: uid_k
   cf_scale_scope: per_step
   cf_unannotated_only: False
+  cf_silence_gate_tau: 0.0
   k2p_neg_deadzone: 0.0
   group_gate_mode: all
   lambda_post: 0.2

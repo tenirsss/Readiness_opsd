@@ -226,6 +226,20 @@ case "$variant" in
                           post_readiness.beta_post=0.45
                           post_readiness.clip_post=3.0)
         ;;
+    frontier_cf_soft_comp)
+        frontier=True; post=True
+        extra_overrides+=(post_readiness.mode=cf_attr_poe
+                          post_readiness.enable_k1=False
+                          post_readiness.dedup_doc_u=True
+                          post_readiness.cf_direct_action=True
+                          post_readiness.cf_sign_by_adv=True
+                          post_readiness.cf_center_scope=uid_k_pos_only
+                          post_readiness.cf_scale_scope=global
+                          post_readiness.cf_unannotated_only=False
+                          post_readiness.cf_silence_gate_tau="${EVISD_SILENCE_GATE_TAU:-1.0}"
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
     cf_comp)
         frontier=False; post=True
         extra_overrides+=(post_readiness.mode=cf_attr_poe

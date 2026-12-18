@@ -116,31 +116,57 @@ Read this before proposing new credit-assignment ideas—every dead end below wa
    - *Two Remaining Bottlenecks Isolated by Deep Diagnostics*:
      1. **Late-Turn Per-Step Std Amplification**: Because `step_sigma[k]` normalized each turn independently, weak $k=3$ utility (`u_k3 = 0.123` vs `u_k2 = 0.340` on 7B; `3B |i_k3| = 0.150 > |i_k2| = 0.086`) got inflated to equal or larger modulation than $k=2$, pushing 3B into `9.9%–14.9%` MuSiQue timeouts and drifting 7B single-hop turns (`1.53 → 2.31` between steps 200 and 300). **Fix**: `cf_scale_scope="global"` (delete per-step scaling).
      2. **Mid-Training Pre/Post Conflict on Annotated HotpotQA**: In `case_study/step_200.jsonl`, **25.0% (3B) / 31.2% (7B)** of winning HotpotQA `delta_pre < 0` turns were lifted by `I_post` (16%–20% sign-flipped positive), contributing to 3B Turn-1 copy collapse (`94%–96%`, 2Wiki `-3.25 pp`) and 7B Frontier single-hop over-rewriting (`NQ dup 33.2%`, 6-dom `45.83%` vs standalone `cf_pos 46.35%`). **Fix**: `cf_unannotated_only=True` (non-overlapping complementary routing; variant `frontier_cf_comp`).
-     3. **7B Not Yet Converged at 300 Steps**: Both 7B Wave 2 models gained **`+0.85 to +0.89 pp`** from step 200 → 300 with healthy entropy (`0.167–0.192`), motivating 400-step Wave 3 training on 7B (`frontier_cf_comp` and resumed `7B orig`).
+     3. **7B Not Yet Converged at 300 Steps**: Both 7B Wave 2 models gained **`+0.85 to +0.89 pp`** from step 200 → 300 with healthy entropy (`0.167–0.192`), motivating 400-step Wave 3 training on 7B (`frontier_cf_comp`, `frontier`, `cf_comp`, and resumed `7B orig`).
+9. **Wave 3 & Wave 4 Closing Ablations (2026-12-16 ~ 12-18): Motivation, Zero-Annotation Gain & Positive-Subgroup Asymmetry Proven**
+   - *Static EviSD Has Zero Net Gain Over Same-Protocol GRPO*: `3B orig` (`41.09%`) ties `3B grpo_base` (`41.09%`, M6 `42.07%`), and `7B orig` (`45.06%@300 → 44.00%@400`, 3.00-turn collapse) trails or barely matches `7B grpo_base` (`45.72%@200 / 44.55%@300`), confirming that naive static privileged evidence fails without dynamic frontier & ex-post credit.
+   - *Zero-Annotation Ex-Post Net Gain (`W4-T9: 3B grpo_cf_comp`)*: Turning off Ex-Ante privilege completely (`evisd.enable=False, cf_unannotated_only=False`) still lifts pure GRPO by **`+1.00 pp` Macro 6** (`42.07% → 43.07%`, Macro 7 `+0.62 pp`: 2Wiki `+2.29`, TriviaQA `+1.61`, NQ `+1.22`), proving standalone annotation-free value.
+   - *Why `uid_k_pos_only` Beats Symmetric `uid_k_outcome` (`W4-T10`: `41.38%` vs `W3-T1`: `43.01%`, **`+1.63 pp`**)*: Centering negative rollouts ($A_i < 0$) separately introduces attribution ambiguity on wrong trajectories (a high-$U$ document may be a correct intermediate hop whose trajectory failed at the final answer step rather than a poison doc). Mid-training Valid Answer rate of `uid_k_outcome` dropped to **`73.89%`** at step 200 (2Wiki `35.92%`), whereas `uid_k_pos_only` held **`99.61%–100%`** valid answers and swept all 7/7 domains over `grpo_base`.
+10. **Wave 4 Direct KL Self-Distillation vs. Outcome-Anchored Bounded Modulation (4/4 Cross-Scale, Cross-Benchmark Verdict)**
+    - *Hypothesis Tested*: Replacing the EviSD bounded modulation shell (`A + λ|A|tanh(·)`) with direct on-policy KL self-distillation (`df_fkl_cf`, `df_fkl_pos_cf`, `df_rkl`, `df_rkl_cf`, unlocking gradients on `A_i = 0` all-wrong groups).
+    - *4/4 Unanimous Empirical Verdict*: Direct KL lost on **every** scale and benchmark:
+      - **Wiki-18 3B**: v1 `df_fkl_cf (0.25)` exploded entropy (`0.48–0.62`, `@100=0.348`, stopped); `df_fkl_pos_cf (0.05)` `@300 = 41.92%`; `df_rkl_cf (0.05)` suffered double entropy collapse (`0.069`) → `@300 = 40.22%`; pure `df_rkl` (no CF) `@300 = 40.85%` (M6 `42.46%`) — all well below bounded **`frontier_cf_comp` (`43.01%`, M6 `44.04%`)**.
+      - **Wiki-18 7B**: `df_rkl_cf` `@300 = 45.24% / @400 = 44.80%` (entropy collapsed to `0.089` and Valid Ans dropped to **`77.37%–96.53%`**) vs. bounded **`cf_comp` (`47.10%`)** & **`frontier_cf_comp` (`46.77%`, 2.22 turns, Valid `99.9%–100%`)**.
+      - **BrowseComp-Plus 4B & 9B (Qwen3-32B Judge)**: `frontier_rkl` collapsed compliance (`Exp` down to `21.3%` on 4B and `14.7%` on 9B) and scored `20.67 / 20.00 / 16.67%` (4B) and `29.33 / 16.67 / 16.67%` (9B), whereas bounded **`frontier_opsd`** achieved **`23.33 / 22.67 / 22.67%`** (4B) and **`36.67 / 28.00 / 20.00%`** (9B) — sweeping **7/7** checkpoints over Dense GRPO.
+    - *Takeaway*: Outcome-blind token KL on noisy same-model partial-evidence prefixes destroys format compliance and entropy balance. Outcome-anchored bounded reweighting (`λ|A|tanh(·)`) acts as a ZPD safety valve that preserves `99%+` compliance and yields the strongest accuracy across all scales.
 
 ---
 
-## 4. Benchmark Summary (Direct 3B & 7B, 51,713-Question 7-Domain Native Eval)
+## 4. Benchmark Summary (All Verified Final Results, 2026-12-18)
 
-| Scale | Variant | 7-Dom Macro | 6-Dom (no Bamb) | NQ | TriviaQA | PopQA | HotpotQA | 2Wiki | MuSiQue | Bamboogle | Avg Searches (NQ/HP/2W) | Status |
+### 4.1 Track A: Wiki-18 7-Domain Native Eval (51,713 Questions, Qwen2.5-3B / 7B-Instruct)
+
+| Scale | Variant | 7-Dom Macro | 6-Dom (no Bamb) | NQ | TriviaQA | PopQA | HotpotQA | 2Wiki | MuSiQue | Bamboogle | Avg Searches / Valid% | Status |
 | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | --- |
-| 3B | Search-R1 (paper GRPO) | 36.50% | — | — | — | — | — | — | — | — | — | Baseline |
-| 3B | `direct_orig300` | 41.09% | 42.47% | 47.09% | 62.19% | 44.50% | 42.21% | 42.47% | 16.34% | 32.80% | 2.05 / 2.08 / 2.17 | Done |
-| 3B | `direct_frontier300` | 42.88% | 43.36% | 46.34% | 62.34% | 47.30% | 42.26% | 44.77% | 17.17% | **40.00%** | 1.53 / 1.90 / 2.11 | Done |
-| 3B | `cf_pos_act_k2p300` (W2 post-only) | 41.66% | 42.87% | 46.40% | 62.47% | 45.70% | **42.36%** | 43.30% | 16.96% | 34.40% | 1.46 / 1.89 / 2.16 | Done (H200) |
-| 3B | `frontier_cf_pos_act_k2p300` (W2) | 42.10% | 42.99% | 46.95% | 62.67% | **47.80%** | 41.77% | 41.52% | 17.21% | 36.80% | 1.69 / 2.20 / 2.52 | Done (H200) |
-| 3B | `cf_comp` (W3 strict 2×2 Ex-Post ablation) | *Ready* | — | — | — | — | — | — | — | — | — | Wave 3 TODO (300 steps) |
-| 3B | **`frontier_cf_comp300` (W3 full)** | **43.01%** | **44.04%** | **48.03%** | **63.13%** | 47.16% | 42.09% | **45.91%** | **17.91%** | 36.80% | 1.97 / 2.09 / 2.18 | **NEW 3B SOTA** |
-| 7B | `orig300` / `orig400` (W1/W3 baseline) | 45.06% / 44.00% | 45.64% / 44.94% | 49.20% / 48.53% | 64.42% / 64.89% | 46.79% / 45.80% | 46.48% / 45.78% | 46.97% / 44.40% | 19.98% / 20.23% | 41.60% / 38.40% | 2.85→3.00 / 2.99→3.00 / 3.00→3.00 | Done (`@400` collapsed to 3.00) |
-| 7B | `frontier` (Ex-Ante only) | *Running* | — | — | — | — | — | — | — | — | — | Wave 3 Running (400 steps) |
-| 7B | `cf_comp` (W3 strict 2×2 Ex-Post ablation) | *Ready* | — | — | — | — | — | — | — | — | — | Wave 3 TODO (400 steps) |
-| 7B | `cf_signed_act_k2p300` (W1 mixed) | 44.30% | 44.89% | 49.72% | 65.47% | 45.97% | 46.43% | 42.57% | 19.16% | 40.80% | 2.45 / 2.85 / 2.93 | Done (H200) |
-| 7B | `frontier_cf_signed_act_k2p300` (W1 mixed) | 45.70% | 45.85% | 49.39% | 65.87% | **48.31%** | 45.29% | 46.11% | 20.11% | 44.80% | 1.74 / 2.16 / 2.41 | Done (H200) |
-| 7B | `cf_pos_act_k2p300` (W2 post-only) | 45.44% | **46.35%** | **50.14%** | **66.55%** | 47.68% | **46.58%** | **47.76%** | 19.40% | 40.00% | 2.27 / 2.39 / 2.60 | Done (H200) |
-| 7B | `frontier_cf_pos_act_k2p300` (W2) | **45.91%** | 45.83% | 48.64% | 66.18% | 46.15% | 46.08% | 46.38% | **21.56%** | **46.40%** | 2.31 / 2.47 / 2.66 | **7B SOTA** |
-| 7B | `frontier_cf_comp` (W3, global $\sigma$ + unann) | *Ready* | — | — | — | — | — | — | — | — | — | Wave 3 TODO (400 steps) |
+| 3B | Search-R1 (paper GRPO) | 36.50% | — | — | — | — | — | — | — | — | — | Paper Ref |
+| 3B | `grpo_base300` (W4-T8, pure GRPO) | 41.09% | 42.07% | 45.84% | 61.47% | 46.33% | 41.77% | 41.48% | 15.56% | 35.20% | 2.15 / 88.5–99.1% | Done |
+| 3B | `orig300` (static EviSD) | 41.09% | 42.47% | 47.09% | 62.19% | 44.50% | 42.21% | 42.47% | 16.34% | 32.80% | 2.05–2.17 / — | Done |
+| 3B | `grpo_cf_comp300` (W4-T9, zero-annot CF) | 41.71% | 43.07% | 47.06% | 63.08% | 46.04% | 42.48% | 43.77% | 15.97% | 33.60% | 2.31 / 85.1–99.8% | Done |
+| 3B | `cf_comp300` (W3-T5, static pre + CF) | 41.85% | 43.50% | 47.87% | 63.11% | 46.13% | **42.92%** | 43.07% | 17.87% | 32.00% | 2.08 / 88.8–99.3% | Done |
+| 3B | `frontier300` (dynamic pre only) | 42.88% | 43.36% | 46.34% | 62.34% | 47.30% | 42.26% | 44.77% | 17.17% | **40.00%** | 1.53–2.11 / — | Done |
+| 3B | **`frontier_cf_comp300` (W3-T1, Main)** | **43.01%** | **44.04%** | **48.03%** | **63.13%** | 47.16% | 42.09% | **45.91%** | **17.91%** | 36.80% | **2.09 / 99.6–100%** | **3B SOTA (7/7 > GRPO)** |
+| 3B | `frontier_cf_outcome_comp300` (W4-T10) | 41.38% | 42.41% | 46.57% | 61.88% | 46.79% | 41.12% | 42.37% | 15.72% | 35.20% | 1.93 / 95.9–99.8% | Done (`uid_k_outcome`) |
+| 3B | `df_fkl_pos_cf300` (W4-T4, FKL-Pos+CF) | 41.92% | 42.77% | 46.5% | 61.9% | 45.5% | 42.8% | 43.4% | 16.6% | 36.8% | 2.09 / 81.2–99.6% | Done (KL ablation) |
+| 3B | `df_rkl300` (W4-T7, pure RKL, no CF) | 40.85% | 42.46% | — | — | — | — | — | — | — | 2.06 / — | Done (KL ablation) |
+| 3B | `df_rkl_cf300` (W4-T3, RKL+CF) | 40.22% | 41.33% | 45.6% | 59.4% | 44.9% | 40.0% | 41.9% | 16.3% | 33.6% | 1.69 / 93.5–98.8% | Done (KL ablation) |
+| 7B | `grpo_base` `@200` / `@300` (W4-T5) | 45.72% / 44.55% | 45.07% (`@200`) | 48.3% | 65.4% | 44.9% | 45.9% | 45.2% | 20.8% | **49.6%** (`@200`) | 2.02 / 92.3–99.3% | Done (pure GRPO) |
+| 7B | `orig` `@300` / `@400` (W1/W3) | 45.06% / 44.00% | 45.64% / 44.94% | 49.20% / 48.53% | 64.42% / 64.89% | 46.79% / 45.80% | 46.48% / 45.78% | 46.97% / 44.40% | 19.98% / 20.23% | 41.60% / 38.40% | 2.94→3.00 / 99.7–100% | Done (`@400` collapsed) |
+| 7B | `frontier` `@300` / `@400` (W3) | 45.76% / 46.79% | 46.19% / 46.85% | 49.31% / 50.03% | 66.06% / 66.52% | 48.03% / 47.98% | 45.60% / 47.05% | 48.08% / 48.85% | 20.07% / 20.69% | 43.20% / 46.40% | 2.25→2.95 / 83.6→100% | Done |
+| 7B | **`cf_comp` `@300` / `@400` (W3-T6)** | **47.10%** / 46.75% | **47.08%** / 46.81% | **50.58%** / 50.42% | **67.06%** / 65.67% | 47.89% / 48.30% | 46.79% / 46.54% | **49.71%** / 48.82% | 20.44% / 21.10% | 47.20% / 46.40% | 2.46→3.00 / **99.9–100%** | **7B Peak EM SOTA** |
+| 7B | **`frontier_cf_comp` `@300` / `@400` (W3)** | **46.77%** / 46.05% | 46.43% / 46.52% | 49.28% / 50.39% | 65.12% / 66.43% | 47.68% / 48.78% | **47.39%** / 47.22% | 46.38% / 45.68% | **22.71%** / 20.65% | **48.80%** / 43.20% | **2.22→2.40** / 96.2–100% | **Best Eff + Anti-Collapse** |
+| 7B | `df_rkl_cf` `@300` / `@400` (W4-T6) | 45.24% / 44.80% | 45.32% / 45.20% | 47.73% / 46.48% | 64.85% / 65.84% | 45.69% / **49.07%** | 45.01% / 46.29% | 47.90% / 43.21% | 20.73% / 20.31% | 44.80% / 42.40% | 1.83→2.00 / 77.4–99.5% | Done (KL ablation) |
 
-*(Full per-checkpoint progression and legacy ablations `frontier_post`, `v25_post`, `hcr`, `poe` are listed in [REPRODUCE.md](REPRODUCE.md#7-reference-benchmark-results-direct-3b-qwen25-3b-instruct).)*
+*(Note: `W4-T11` running `3B frontier_cf_comp` under Search-R1 official budget `BS=512, n=5, 350 steps` is currently in progress: `val/hotpotqa @50=0.400 → @100=0.466 → @150=0.474`. Legacy Wave 1/2 runs and full per-checkpoint progression are listed in [REPRODUCE.md](REPRODUCE.md#7-reference-benchmark-results-direct-3b-7b--browsecomp-plus).)*
+
+### 4.2 Track B: BrowseComp-Plus Long-Horizon Search (`seed42_680_150`, 150 Test Questions, Qwen3-Embedding-8B + 14-Turn 20k + Qwen3-32B Judge)
+
+| Model | Method | `@0` (Bare) | `@30` | `@60` | `@90` | `@120` | Summary |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen3.5-4B | Dense GRPO | 16.00% | 20.67% | 22.00% | 10.00% *(collapse)* | 15.33% | Baseline |
+| Qwen3.5-4B | **`frontier_opsd` (Bounded Main)** | 16.00% | **23.33%** *(+2.66)* | **22.67%** *(+0.67; 5.57 vs 7.50t)* | **22.67%** *(+12.67; 2.63t)* | **16.00%** *(+0.67)* | **4/4 Win vs GRPO** |
+| Qwen3.5-4B | `frontier_rkl` (DF-RKL, 0.05) | 16.00% | 20.67% | 20.00% *(Exp 24.0%)* | 16.67% *(Exp 21.3%)* | — | Compliance collapsed |
+| Qwen3.5-9B | Dense GRPO | 18.00% | 36.00% | 22.00% | 18.67% | — | Baseline |
+| Qwen3.5-9B | **`frontier_opsd` (Bounded Main)** | 18.00% | **36.67%** *(+0.67; EM +2.00)* | **28.00%** *(+6.00; 4.81 vs 6.08t)* | **20.00%** *(+1.33)* | — | **3/3 Win vs GRPO** |
+| Qwen3.5-9B | `frontier_rkl` (DF-RKL, 0.05) | 18.00% | 29.33% | 16.67% *(Exp 14.7%)* | 16.67% *(Exp 16.7%)* | — | Compliance collapsed |
 
 ---
 

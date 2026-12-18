@@ -579,6 +579,11 @@ class EviSDRayTrainer(RayPPOTrainer):
                                     and post_mode in CF_ATTR_POE_MODES
                                     and self.config.post_readiness.get("cf_sign_by_adv", False)
                                 )
+                                silence_gate_tau = (
+                                    float(self.config.post_readiness.get("cf_silence_gate_tau", 0.0))
+                                    if (use_post and post_mode in CF_ATTR_POE_MODES)
+                                    else 0.0
+                                )
                                 modulation_result = apply_evisd_advantage_modulation(
                                     advantages=batch.batch["advantages"],
                                     student_log_probs=student_log_probs,
@@ -591,6 +596,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                                     search_score_policy=search_score_policy,
                                     post_log_odds=poe_post_log_odds,
                                     sign_post_by_adv=sign_post_by_adv,
+                                    silence_gate_tau=silence_gate_tau,
                                 )
                                 if _save_case_study:
                                     (

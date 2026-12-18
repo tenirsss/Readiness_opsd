@@ -826,11 +826,13 @@ def apply_bcp_dual_modulation(
     beta_pre: float = 5.0,
     evisd_lambda: float = 0.2,
     sign_post_by_adv: bool = True,
+    silence_gate_tau: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Apply unified PoE Log-Odds modulation with strict `empty_gap` priority.
 
         A_hat_t = A_t + lambda * |A_t| * score_t * effective_mask_t
-        score_t = tanh(beta_pre * (log p_T - log p_S) + sign(A_t) * post_log_odds_t)
+        score_t = tanh(a_t + g_t * sign(A_t) * post_log_odds_t), a_t = beta_pre * (log p_T - log p_S)
+        g_t = exp(-|a_t| / silence_gate_tau) when silence_gate_tau > 0 else 1.0,
         with score_t = -1.0 wherever search_score_policy < 0 (`empty_gap` early-stop override).
     """
     adv = torch.nan_to_num(advantages.float(), nan=0.0, posinf=0.0, neginf=0.0)
@@ -856,9 +858,15 @@ def apply_bcp_dual_modulation(
     else:
         effective_mask = resp
 
-    joint = float(beta_pre) * delta
+    a = float(beta_pre) * delta
     if eff_post is not None:
-        joint = joint + eff_post
+        if silence_gate_tau > 0.0:
+            gate = torch.exp(-a.abs() / float(silence_gate_tau))
+            joint = a + gate * eff_post
+        else:
+            joint = a + eff_post
+    else:
+        joint = a
     scores = torch.tanh(joint)
 
     if search_score_policy is not None:

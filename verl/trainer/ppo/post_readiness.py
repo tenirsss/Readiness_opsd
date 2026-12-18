@@ -101,6 +101,9 @@ def validate_post_config(config):
         scale_scope = str(post.get("cf_scale_scope", "per_step"))
         if mode == CF_ATTR_POE_MODE and scale_scope not in CF_SCALE_SCOPES:
             raise ValueError(f"{mode} requires cf_scale_scope in {sorted(CF_SCALE_SCOPES)}, got {scale_scope!r}")
+        silence_tau = float(post.get("cf_silence_gate_tau", 0.0))
+        if not (math.isfinite(silence_tau) and silence_tau >= 0.0):
+            raise ValueError(f"{mode} requires finite cf_silence_gate_tau >= 0, got {silence_tau!r}")
         return
     if mode == POE_MODE:
         if config.algorithm.adv_estimator != "grpo":

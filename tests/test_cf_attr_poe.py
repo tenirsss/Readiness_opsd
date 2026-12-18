@@ -858,6 +858,67 @@ def test_cf_attr_global_sigma_and_unannotated_only():
     assert math.isclose(m_glob["post_readiness/valid_turn_ratio"], 1.0, rel_tol=1e-6)
 
 
+def test_oracle_silence_gating():
+    """Verify closed-form Oracle Silence Gating: s = tanh(a + exp(-|a|/tau) * b)."""
+    # 4 tokens on 1 winning trajectory (A = +1.0):
+    #   tok 0: unannotated / neutral (delta=0.0 -> a=0.0), b=+0.8 -> gate=1.0 -> tanh(0.8)
+    #   tok 1: strong negative oracle (delta=-0.6 -> a=-3.0), b=+1.0 -> gate=exp(-3) -> stays strongly negative!
+    #   tok 2: moderate oracle (delta=+0.2 -> a=+1.0), b=-0.5 -> gate=exp(-1) -> a + exp(-1)*(-0.5)
+    #   tok 3: empty_gap row override -> strictly -1.0 even with positive b
+    adv = torch.tensor([[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]], dtype=torch.float32)
+    student_lp = torch.zeros_like(adv)
+    teacher_lp = torch.tensor([[0.0, -0.6, 0.2], [0.0, 0.0, 0.0]], dtype=torch.float32)
+    resp_mask = torch.ones_like(adv)
+    mod_mask = torch.ones_like(adv)
+    post_lo = torch.tensor([[0.8, 1.0, -0.5], [1.2, 1.2, 1.2]], dtype=torch.float32)
+    policy = torch.tensor([[1], [-1]], dtype=torch.int8)
+
+    # 1) Legacy silence_gate_tau=0.0 matches exact tanh(a + b)
+    new_legacy, m_legacy = apply_evisd_advantage_modulation(
+        adv, student_lp, teacher_lp, resp_mask, mod_mask,
+        beta=5.0, evisd_lambda=0.2, search_score_policy=policy,
+        post_log_odds=post_lo, sign_post_by_adv=True, silence_gate_tau=0.0,
+    )
+    assert "evisd/silence_gate_mean" not in m_legacy
+    assert math.isclose(new_legacy[0, 1].item(), 1.0 + 0.2 * math.tanh(-3.0 + 1.0), rel_tol=1e-5)
+
+    # 2) Oracle Silence Gating with tau=1.0
+    tau = 1.0
+    new_soft, m_soft = apply_evisd_advantage_modulation(
+        adv, student_lp, teacher_lp, resp_mask, mod_mask,
+        beta=5.0, evisd_lambda=0.2, search_score_policy=policy,
+        post_log_odds=post_lo, sign_post_by_adv=True, silence_gate_tau=tau,
+    )
+    # tok 0: a=0 -> gate=1.0 -> exact pure CF tanh(0.8)
+    assert math.isclose(new_soft[0, 0].item(), 1.0 + 0.2 * math.tanh(0.8), rel_tol=1e-5)
+    # tok 1: a=-3.0 -> gate=exp(-3) -> zero sign-flip, strictly stronger suppression than ungated
+    exp_neg3 = math.exp(-3.0 / tau)
+    assert math.isclose(new_soft[0, 1].item(), 1.0 + 0.2 * math.tanh(-3.0 + exp_neg3 * 1.0), rel_tol=1e-5)
+    assert new_soft[0, 1].item() < new_legacy[0, 1].item()
+    # tok 2: a=+1.0 -> gate=exp(-1) -> damped negative b
+    exp_neg1 = math.exp(-1.0 / tau)
+    assert math.isclose(new_soft[0, 2].item(), 1.0 + 0.2 * math.tanh(1.0 + exp_neg1 * (-0.5)), rel_tol=1e-5)
+    # row 1: empty_gap policy=-1 strictly overrides to -1.0
+    assert torch.allclose(new_soft[1], torch.full((3,), 1.0 - 0.2, dtype=torch.float32))
+    assert math.isclose(m_soft["evisd/silence_gate_tau"], tau, rel_tol=1e-6)
+    assert 0.0 < m_soft["evisd/silence_gate_overlap_mean"] < m_soft["evisd/silence_gate_mean"] <= 1.0
+
+    # 3) Validator rejects negative/non-finite cf_silence_gate_tau
+    bad_cfg = OmegaConf.create({
+        "algorithm": {"adv_estimator": "grpo", "evisd": {"enable": True, "enable_teacher": True, "lambda": 0.2}},
+        "env": {"env_name": "search"},
+        "post_readiness": {
+            "enable": True, "mode": CF_ATTR_POE_MODE, "beta_post": 0.45, "clip_post": 3.0,
+            "cf_center_scope": "uid_k_pos_only", "cf_scale_scope": "global", "cf_silence_gate_tau": -0.5,
+        },
+    })
+    try:
+        validate_post_config(bad_cfg)
+        raise AssertionError("Expected ValueError for negative cf_silence_gate_tau")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     test_ablate_last_observation()
     test_prepare_build_and_compute_cf_attr()
@@ -867,4 +928,5 @@ if __name__ == "__main__":
     test_cf_attr_direct_action_and_outcome_signed()
     test_cf_attr_within_outcome_zero_covariance_bias()
     test_cf_attr_global_sigma_and_unannotated_only()
-    print("ALL test_cf_attr_poe, signed_direct_action, within_outcome & complementary CHECKS PASSED!")
+    test_oracle_silence_gating()
+    print("ALL test_cf_attr_poe, signed_direct_action, within_outcome, complementary & silence_gating CHECKS PASSED!")

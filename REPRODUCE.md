@@ -246,7 +246,11 @@ bash scripts/repro/run_direct_3b.sh frontier_cf_signed_act_k2p --check
 | `frontier_cf_outcome_act_k2p` | Zero-Bias Both-Outcome Direct-Action CF Attribution (`(uid, k, sign(A))` subgroup centering) | `post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_outcome, beta_post=0.45, clip_post=3.0` |
 | `cf_pos_global` | Standalone Zero-Bias Winner-Only CF + Global $\sigma$ | `frontier=False, ..., cf_center_scope=uid_k_pos_only, cf_scale_scope=global` |
 | **`cf_comp`** | **Wave 3 Strict 2×2 Ex-Post Ablation** (static EviSD + Global-$\sigma$ Zero-Bias CF on unannotated; exact counterpart of `frontier_cf_comp` with `frontier=False`) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, cf_scale_scope=global, cf_unannotated_only=True, beta_post=0.45, clip_post=3.0` |
-| **`frontier_cf_comp`** | **Wave 3 Full Complementary EviSD** (Frontier on annotated + Global-$\sigma$ Zero-Bias CF on unannotated) | `frontier=True, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, cf_scale_scope=global, cf_unannotated_only=True, beta_post=0.45, clip_post=3.0` |
+| **`frontier_cf_comp`** | **Wave 3 Main Complementary EviSD** (Frontier on annotated + Global-$\sigma$ Zero-Bias CF on unannotated) | `frontier=True, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, cf_center_scope=uid_k_pos_only, cf_scale_scope=global, cf_unannotated_only=True, beta_post=0.45, clip_post=3.0` |
+| `grpo_base` | Pure GRPO baseline (`verl.trainer.main_ppo`, no EviSD pre or post) | `pre=False, frontier=False, post=False` |
+| `df_fkl_cf` / `df_fkl` | Wave 4 v1 Dynamic Frontier Top-K Forward-KL (`coef=0.25`, entropy-explosion ablation) | `pre_injection_mode=df_fkl, use_df_fkl_loss=True, df_fkl_mode=fkl` |
+| `df_fkl_pos_cf` | Wave 4 v2 Winner-Gated Forward-KL + CF (`coef=0.05`) | `pre_injection_mode=df_fkl, df_fkl_positive_only=True, df_fkl_mode=fkl, df_fkl_coef=0.05` |
+| `df_rkl_cf` | Wave 4 v2 Mode-Seeking Reverse-KL + CF (`coef=0.05`; set `post_readiness.enable=False` for pure `df_rkl`) | `pre_injection_mode=df_fkl, df_fkl_mode=rkl, df_fkl_coef=0.05, df_fkl_max_kl=5.0` |
 | `cf_signed_act_k2p` | Standalone New Post Ablation (mixed `uid_k`, legacy Wave 1) | `frontier=False, post_readiness.mode=cf_attr_poe, enable_k1=False, dedup_doc_u=True, cf_direct_action=True, cf_sign_by_adv=True, beta_post=0.45, clip_post=3.0` |
 
 ### 5.3 Launch Command (Foreground Single-Job with Built-In CPU Retriever)
@@ -326,9 +330,11 @@ Outputs are written to `$EVISD_EVAL_OUTPUT_DIR` (default `outputs/direct_3b/eval
 
 ---
 
-## 7. Reference Benchmark Results (Direct 3B, Qwen2.5-3B-Instruct)
+## 7. Reference Benchmark Results (Direct 3B, 7B & BrowseComp-Plus)
 
-All numbers below are from our verified **51,713-question** greedy native rollout (`temperature=0`, `topk=3`, `max_steps=4`, `max_prompt_length=4096`, `max_response_length=512`, Wiki-18 E5-Flat CPU retriever):
+All Wiki-18 numbers below are from our verified **51,713-question** greedy native rollout (`temperature=0`, `topk=3`, `max_steps=4`, `max_prompt_length=4096`, `max_response_length=512`, Wiki-18 E5-Flat CPU retriever).
+
+### 7.1 Legacy Direct 3B Progression (Wave 0–1)
 
 | Domain (Rows) | `orig300` | `frontier300` | `post300` | `frontier_post300` | `v25_post300` | `hcr300` | `poe300` | `cf_poe300` | `cf_k2p_poe300` | `cf_signed_act_k2p300` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -341,66 +347,55 @@ All numbers below are from our verified **51,713-question** greedy native rollou
 | Bamboogle (125) | 32.80% | **40.00%** | 36.80% | 36.80% | 32.00% | 33.60% | 30.40% | 30.40% | 35.20% | 32.80% |
 | **7-Domain Macro EM** | **41.09%** | **42.88%** | **42.46%** | **41.88%** | **40.63%** | **41.05%** | **40.70%** | **41.32%** | **41.33%** | **40.71%** |
 
-Checkpoint progression (`step 100 → 200 → 300`, 7-Domain Macro EM):
-- `3B direct_post`: `37.05% → 41.12% → 42.46%`
-- `3B direct_frontier_cf_pos_act_k2p` (Wave 2): `36.77% → 40.45% → 42.10%` *(PopQA **47.80%** all-time 3B #1)*
-- `3B direct_frontier_post`: `37.76% → 41.08% → 41.88%`
-- `3B direct_cf_pos_act_k2p` (Wave 2): `36.68% → 40.55% → 41.66%`
-- `3B direct_frontier_cf_k2p_poe`: `38.60% → 40.17% → 41.33%`
-- `3B direct_frontier_cf_poe`: `37.05% → 40.75% → 41.32%`
-- `3B direct_frontier_cf_signed_act_k2p`: `38.68% → 36.13% → 40.71%`
-- `7B orig` (Wave 1): `41.22% → 44.53% → 45.06%` (6-dom `45.64%`)
-- `7B cf_signed_act_k2p` (Wave 1): `43.00% → 44.79% → 44.30%`
-- `7B frontier_cf_signed_act_k2p` (Wave 1): `42.19% → 44.56% → 45.70%`
-- `7B cf_pos_act_k2p` (Wave 2): `— → 45.05% → 45.44%` (6-dom **`46.35%`** #1; NQ **`50.14%`**, 2Wiki **`47.76%`**)
-- `7B frontier_cf_pos_act_k2p` (Wave 2): `— → 45.02% → 45.91%` (**7B SOTA**; MuSiQue **`21.56%`**, Bamboogle **`46.40%`**)
+### 7.2 Wave 3 & Wave 4 Closing Checkpoint Progressions (Direct 3B & 7B, `step 100 → 200 → 300 [→ 400]`, 7-Domain Macro EM)
+
+**Qwen2.5-3B-Instruct**:
+- `3B grpo_base` (W4-T8, pure GRPO): `38.58% → 40.75% → 41.09%` (M6 `42.07%`, avg `2.15` turns, Valid `88.5–99.1%`)
+- `3B grpo_cf_comp` (W4-T9, zero-annot GRPO + CF): `36.78% → 39.62% → 41.71%` (M6 `43.07%`, `+1.00 pp` vs GRPO, avg `2.31` turns, Valid `85.1–99.8%`)
+- `3B cf_comp` (W3-T5, static pre + CF): `36.40% → 40.82% → 41.85%` (M6 `43.50%`, avg `2.08` turns, Valid `88.8–99.3%`)
+- **`3B frontier_cf_comp` (W3-T1, Main SOTA)**: `37.14% → 40.71% → 43.01%` (M6 **`44.04%`**, 7/7 domains > `grpo_base`, avg `2.09` turns, Valid **`99.6–100%`**; `@400 = 42.23%` confirms `@300` peak)
+- `3B frontier_cf_outcome_comp` (W4-T10, `uid_k_outcome`): `36.86% → 39.54% → 41.38%` (M6 `42.41%`, `@200` Valid dropped to `73.89%`, `-1.63 pp` vs `uid_k_pos_only`)
+- `3B df_fkl_pos_cf` (W4-T4, FKL-Pos + CF): `37.13% → 39.84% → 41.92%` (M6 `42.77%`, Valid `81.2–99.6%`)
+- `3B df_rkl` (W4-T7, pure RKL, no CF): `— → 39.16% → 40.85%` (M6 `42.46%`, avg `2.06` turns)
+- `3B df_rkl_cf` (W4-T3, RKL + CF): `38.15% → 40.32% → 40.22%` (M6 `41.33%`, avg `1.69` turns, entropy collapsed to `0.069`)
+- Legacy Wave 2: `cf_pos_act_k2p` (`36.68% → 40.55% → 41.66%`), `frontier_cf_pos_act_k2p` (`36.77% → 40.45% → 42.10%`)
+
+**Qwen2.5-7B-Instruct**:
+- `7B grpo_base` (W4-T5, pure GRPO): `42.60% → 45.72% → 44.55%` (M6 `45.07%` at `@200`, avg `2.02` turns, Valid `92.3–99.3%`)
+- `7B orig` (W1/W3 static EviSD): `41.22% → 44.53% → 45.06% → 44.00%` (collapsed to `3.00` turns on all 7 domains at `@400`)
+- `7B frontier` (W3 dynamic pre only): `42.56% → 44.19% → 45.76% → 46.79%` (M6 `46.85%` at `@400`, turns `2.25 → 2.95`)
+- **`7B cf_comp` (W3-T6, static pre + CF — 7B Peak EM SOTA)**: `42.00% → 45.53% → 47.10% → 46.75%` (`@300` M6 **`47.08%`**, NQ `50.58%`, TriviaQA `67.06%`, 2Wiki `49.71%`, Valid `99.9–100%`, turns `2.46 → 3.00`)
+- **`7B frontier_cf_comp` (W3 Full — Best Efficiency & Anti-Collapse)**: `42.80% → 44.63% → 46.77% → 46.05%` (`@300` HotpotQA `47.39%`, MuSiQue **`22.71%`**, Bamboogle **`48.80%`**, avg **`2.22` turns**, ONLY 7B 2×2 variant not collapsing to `3.00` turns at `@400`: **`2.40` turns**)
+- `7B df_rkl_cf` (W4-T6, RKL + CF): `41.82% → 44.16% → 45.24% → 44.80%` (avg `1.83 → 2.00` turns, but Valid Ans dropped to `77.4–96.5%` and entropy collapsed to `0.089`)
+- Legacy Wave 1/2: `cf_signed_act_k2p` (`43.00% → 44.79% → 44.30%`), `frontier_cf_signed_act_k2p` (`42.19% → 44.56% → 45.70%`), `cf_pos_act_k2p` (`— → 45.05% → 45.44%`), `frontier_cf_pos_act_k2p` (`— → 45.02% → 45.91%`)
+
+### 7.3 BrowseComp-Plus (`seed42_680_150`, 150 Test Questions, Official Qwen3-Embedding-8B + Qwen3-32B Judge)
+
+| Model | Method | `@0` (Bare) | `@30` | `@60` | `@90` | `@120` | Verdict |
+| :---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen3.5-4B | Dense GRPO | 16.00% | 20.67% | 22.00% | 10.00% | 15.33% | Baseline |
+| Qwen3.5-4B | **`frontier_opsd` (Bounded Main)** | 16.00% | **23.33%** | **22.67%** | **22.67%** | **16.00%** | **4/4 Win vs GRPO** |
+| Qwen3.5-4B | `frontier_rkl` (DF-RKL, 0.05) | 16.00% | 20.67% | 20.00% | 16.67% | — | Exp collapsed (`24% / 21%`) |
+| Qwen3.5-9B | Dense GRPO | 18.00% | 36.00% | 22.00% | 18.67% | — | Baseline |
+| Qwen3.5-9B | **`frontier_opsd` (Bounded Main)** | 18.00% | **36.67%** | **28.00%** | **20.00%** | — | **3/3 Win vs GRPO** |
+| Qwen3.5-9B | `frontier_rkl` (DF-RKL, 0.05) | 18.00% | 29.33% | 16.67% | 16.67% | — | Exp collapsed (`14.7% / 16.7%`) |
 
 ---
 
-## 8. Pending Experiments & Wave 3 TODOs
+## 8. Completed Waves & Remaining Track Status (2026-12-18)
 
-### 8.1 Completed Wave 1 + Wave 2 Findings
-- [x] **Wave 1 + Wave 2 (3B & 7B) Completed**: Zero-bias `uid_k_pos_only` achieved **4/4 positive gains** over mixed `uid_k` (`+1.10`, `+1.39`, `+1.14`, `+0.21 pp`).
-- [x] **Deep Diagnostics Completed** (see [METHOD.md](METHOD.md#3-evolution--do-not-repeat-failure-ledger), Lesson 8):
-  1. Per-step `step_sigma[k]` amplified tiny $k=3$ utility (`u_k3=0.123`) into `|i_k3|=0.146 > |i_k2|=0.130`, causing 3B MuSiQue timeouts (`9.9%–14.9%`) and 7B single-hop turn drift (`1.53 → 2.31`) → fixed by **`cf_scale_scope=global`**.
-  2. Mid-training Pre/Post conflict lifted `25%–31%` of winning annotated HotpotQA `delta_pre < 0` turns → fixed by **`cf_unannotated_only=True`** (non-overlapping complementary routing; variant `frontier_cf_comp`).
-  3. Both 7B Wave 2 models gained `+0.85 to +0.89 pp` from step 200 → 300 without saturating (`entropy 0.167–0.192`) → extend 7B runs to **400 steps**.
-
-### 8.2 Wave 3 Priority Experiment TODOs (H200 `141_fast` / H100 `80_fast`)
-
-1. **[x] `3B frontier_cf_comp` (300 steps — DONE: NEW 3B SOTA `43.01%` 7-dom / `44.04%` 6-dom!)**:
-   - NQ **`48.03%`** (#1), TriviaQA `63.13%`, PopQA `47.16%`, HotpotQA `42.09%`, 2Wiki **`45.91%`** (#1, `+4.39 pp` vs W2), MuSiQue **`17.91%`** (#1 frontier), Bamboogle `36.80%`; `Valid Ans = 99.61%–100.00%`.
-
-2. **[ ] `3B cf_comp` (300 steps + 7-domain eval `300 / 200 / 100`)** — Strict 2×2 Ex-Post ablation matching `frontier_cf_comp` (`frontier=False`, `cf_center_scope=uid_k_pos_only`, `cf_scale_scope=global`, `cf_unannotated_only=True`):
-    ```bash
-    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    EVISD_MODEL=Qwen2.5-3B-Instruct \
-    EVISD_H8_PROFILE=141_fast \
-    EVISD_RETRIEVAL_THREADS=48 \
-    EVISD_RETRIEVAL_PORT=8014 \
-    EVISD_TOTAL_STEPS=300 \
-    bash scripts/repro/run_direct_3b.sh cf_comp --with-retrieval \
-      2>&1 | tee outputs/direct_3b/run_direct_cf_comp_3b.log
-    ```
-
-3. **[ ] `7B frontier_cf_comp` (400 steps — IN PROGRESS on Node 1)** + 7-domain eval `400 / 300 / 200 / 100`.
-
-4. **[x] `7B orig` Resume `300 → 400` Steps — DONE (`44.00%` 7-dom / `44.94%` 6-dom, `-1.06 pp` degradation vs step 300, collapsed to `3.00` searches on all 7 domains!)**.
-
-5. **[ ] `7B frontier` (400 steps — IN PROGRESS on Node 3)** + 7-domain eval `400 / 300 / 200 / 100`.
-
-6. **[ ] `7B cf_comp` (400 steps + 7-domain eval `400 / 300 / 200 / 100`)** — Strict 2×2 Ex-Post ablation on 7B once a 7B node frees up:
-    ```bash
-    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-    EVISD_MODEL=Qwen2.5-7B-Instruct \
-    EVISD_H8_PROFILE=141_fast \
-    EVISD_RETRIEVAL_THREADS=48 \
-    EVISD_RETRIEVAL_PORT=8014 \
-    EVISD_TOTAL_STEPS=400 \
-    EVISD_MAX_CKPTS=4 \
-    bash scripts/repro/run_direct_3b.sh cf_comp --with-retrieval \
-      2>&1 | tee outputs/direct_3b/run_direct_cf_comp_7b_400.log
-    ```
+### 8.1 Completed Waves 1–4 Milestones
+- [x] **Wave 1 + Wave 2 (3B & 7B)**: Zero-bias `uid_k_pos_only` achieved **4/4 positive gains** over mixed `uid_k` (`+1.10`, `+1.39`, `+1.14`, `+0.21 pp`); global-$\sigma$ + non-overlapping complementary routing (`cf_unannotated_only=True`) eliminated late-turn amplification and annotated-turn conflict.
+- [x] **Wave 3 (Strict 2×2 on 3B & 7B, 20/20 checkpoints)**:
+  - `3B frontier_cf_comp @300` = **`43.01%`** (M6 **`44.04%`**, 7/7 domains > `grpo_base`, Valid `99.6–100%`).
+  - `7B cf_comp @300` = **`47.10%`** (M6 **`47.08%`**, 7B Peak EM SOTA, Valid `99.9–100%`); `7B frontier_cf_comp @300` = **`46.77%`** (MuSiQue `22.71%`, Bamboogle `48.80%`, `2.22` turns, only 7B variant avoiding `3.00`-turn collapse at `@400`).
+- [x] **Wave 4 Closing Ablations & Direct-KL Comparison**:
+  - Pure GRPO baselines (`3B grpo_base 41.09%`, `7B grpo_base 45.72%@200 / 44.55%@300`) confirm static `orig` yields ~0 net gain over GRPO.
+  - Zero-annotation `3B grpo_cf_comp` = **`41.71%`** (`+1.00 pp` M6 over GRPO).
+  - Positive-subgroup asymmetry confirmed: `uid_k_pos_only` (`43.01%`) beats `uid_k_outcome` (`41.38%`) by **`+1.63 pp`**.
+  - Bounded modulation beats direct KL (`DF-FKL` / `DF-RKL`) **4/4** across Wiki-18 3B/7B and BrowseComp-Plus 4B/9B.
+- [x] **BrowseComp-Plus 4B & 9B**: Bounded `frontier_opsd` sweeps **7/7** checkpoints over Dense GRPO and beats `frontier_rkl` at every checkpoint.
+- [ ] **In Progress (`W4-T11`)**: `3B frontier_cf_comp` under Search-R1 official budget (`BS=512, n=5, ppo_mini_batch=256, 350 steps`) — currently at `162/350` (`val/hotpotqa @50=0.400 → @100=0.466 → @150=0.474`).
 
 ### 8.3 BrowseComp-Plus (`verl 0.10.0` + `Qwen3.5`) Evidence Transfer & Credit Core
 - **Encrypted Train-Only Evidence (`680` queries, zero test-set rows, zero plaintext in Git)**:
