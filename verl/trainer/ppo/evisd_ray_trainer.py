@@ -31,9 +31,11 @@ from verl.trainer.ppo.df_fkl_utils import DF_FKL_PRE_MODE, build_df_fkl_mask
 from verl.trainer.ppo.evisd_utils import (
     CENTERED_PRE_MODE,
     HCR_PRE_MODE,
+    TR_IS_PRE_MODE,
     apply_centered_pre_modulation,
     apply_evisd_advantage_modulation,
     apply_hcr_pre_modulation,
+    apply_tr_is_advantage_modulation,
     validate_pre_config,
 )
 from verl.trainer.ppo.teacher_privilege import (
@@ -492,6 +494,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                         centered_pre = evisd_cfg.get("pre_injection_mode") == CENTERED_PRE_MODE
                         hcr_pre = evisd_cfg.get("pre_injection_mode") == HCR_PRE_MODE
                         df_fkl_pre = evisd_cfg.get("pre_injection_mode") == DF_FKL_PRE_MODE
+                        tr_is_pre = evisd_cfg.get("pre_injection_mode") == TR_IS_PRE_MODE
                         if use_teacher and evisd_cfg.get("enable", False):
                             if df_fkl_pre:
                                 fkl_mask, fkl_mask_metrics = build_df_fkl_mask(
@@ -572,6 +575,39 @@ class EviSDRayTrainer(RayPPOTrainer):
                                     ) = hcr_result
                                 else:
                                     batch.batch["advantages"], evisd_metrics = hcr_result
+                            elif tr_is_pre:
+                                poe_post_log_odds = post_modulation if (use_post and post_mode in {POE_MODE, *CF_ATTR_POE_MODES}) else None
+                                sign_post_by_adv = bool(
+                                    use_post
+                                    and post_mode in CF_ATTR_POE_MODES
+                                    and self.config.post_readiness.get("cf_sign_by_adv", False)
+                                )
+                                silence_gate_tau = (
+                                    float(self.config.post_readiness.get("cf_silence_gate_tau", 0.0))
+                                    if (use_post and post_mode in CF_ATTR_POE_MODES)
+                                    else 0.0
+                                )
+                                modulation_result = apply_tr_is_advantage_modulation(
+                                    advantages=batch.batch["advantages"],
+                                    student_log_probs=student_log_probs,
+                                    teacher_log_probs=teacher_lp,
+                                    response_mask=response_mask,
+                                    modulation_mask=modulation_mask,
+                                    evisd_lambda=evisd_cfg.get("lambda", 0.2),
+                                    return_intermediates=_save_case_study,
+                                    search_score_policy=search_score_policy,
+                                    post_log_odds=poe_post_log_odds,
+                                    sign_post_by_adv=sign_post_by_adv,
+                                    silence_gate_tau=silence_gate_tau,
+                                )
+                                if _save_case_study:
+                                    (
+                                        batch.batch["advantages"],
+                                        evisd_metrics,
+                                        _evisd_intermediates,
+                                    ) = modulation_result
+                                else:
+                                    batch.batch["advantages"], evisd_metrics = modulation_result
                             else:
                                 poe_post_log_odds = post_modulation if (use_post and post_mode in {POE_MODE, *CF_ATTR_POE_MODES}) else None
                                 sign_post_by_adv = bool(

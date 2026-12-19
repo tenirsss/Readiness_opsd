@@ -9,12 +9,18 @@ LEGACY_PRE_MODE = "evisd_mult_tanh"
 CENTERED_PRE_MODE = "centered_clipped_additive"
 HCR_PRE_MODE = "hcr_token_reweight"
 DF_FKL_PRE_MODE = "df_fkl"
+TR_IS_PRE_MODE = "tr_is"
 
 
 def validate_pre_config(config):
     evisd = config.algorithm.get("evisd", {})
     mode = evisd.get("pre_injection_mode", LEGACY_PRE_MODE)
     if mode == LEGACY_PRE_MODE:
+        return
+    if mode == TR_IS_PRE_MODE:
+        lam = float(evisd.get("lambda", 0.2))
+        if not (math.isfinite(lam) and 0.0 <= lam < 1.0):
+            raise ValueError(f"tr_is requires finite 0 <= lambda < 1, got {lam!r}")
         return
     if mode == DF_FKL_PRE_MODE:
         actor = config.actor_rollout_ref.actor
@@ -347,6 +353,140 @@ def apply_hcr_pre_modulation(
             "delta": delta.detach(),
             "evisd_score": evisd_score.detach(),
             "evisd_bonus": evisd_bonus.detach(),
+            "advantages_before": advantages_before.detach(),
+        }
+        return new_advantages, metrics, intermediates
+
+    return new_advantages, metrics
+
+
+def apply_tr_is_advantage_modulation(
+    advantages: torch.Tensor,
+    student_log_probs: torch.Tensor,
+    teacher_log_probs: torch.Tensor,
+    response_mask: torch.Tensor,
+    modulation_mask: torch.Tensor | None = None,
+    evisd_lambda: float = 0.2,
+    return_intermediates: bool = False,
+    search_score_policy: torch.Tensor | None = None,
+    post_log_odds: torch.Tensor | None = None,
+    sign_post_by_adv: bool = True,
+    silence_gate_tau: float = 0.2,
+    eta_post: float | None = None,
+) -> tuple[torch.Tensor, dict] | tuple[torch.Tensor, dict, dict]:
+    """Trust-Region Self-Interventional Importance Weighting (tanh-free, beta-free).
+
+    Replaces EviSD's `A + lambda * |A| * tanh(beta * delta)` shell with a native
+    PPO-clipped importance ratio directly in probability space:
+        w_{i,k,t} = clip( (pi_T / pi_S)^{sign(A_i)} * exp(g_{i,k,t} * eta_post * I^post_{i,k}),
+                          1 - lambda, 1 + lambda )
+        A_hat_{i,k,t} = w_{i,k,t} * A_i
+    where:
+      - log(pi_T / pi_S) = delta_t = stop_grad(teacher_log_probs - student_log_probs)
+      - g_{i,k,t} = exp(-|delta_t| / silence_gate_tau) when silence_gate_tau > 0 else 1.0
+      - eta_post defaults to evisd_lambda (matching first-order scale with zero extra tuning)
+      - On empty_gap (search_score_policy < 0), w is set to the punitive boundary
+        (1 - lambda for A >= 0, 1 + lambda for A < 0).
+    """
+    lam = float(evisd_lambda)
+    post_scale = lam if eta_post is None else float(eta_post)
+    lo, hi = 1.0 - lam, 1.0 + lam
+
+    student_log_probs = student_log_probs.detach()
+    teacher_log_probs = teacher_log_probs.detach()
+
+    delta = torch.nan_to_num(
+        (teacher_log_probs - student_log_probs).float(),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    advantages_before = advantages.clone()
+    adv_f = torch.nan_to_num(advantages.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    resp_f = response_mask.to(device=adv_f.device, dtype=torch.float32)
+
+    post_f = None
+    if post_log_odds is not None:
+        post_f = torch.nan_to_num(
+            post_log_odds.to(device=adv_f.device, dtype=torch.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+
+    effective_mask = resp_f
+    if modulation_mask is not None:
+        mod_mask = modulation_mask.to(device=adv_f.device, dtype=torch.float32)
+        if post_f is not None:
+            post_mask = (post_f != 0).to(dtype=torch.float32)
+            mod_mask = torch.maximum(mod_mask, post_mask)
+        effective_mask = resp_f * mod_mask
+
+    sign_a = torch.sign(adv_f)
+    log_w = sign_a * delta
+    gate = None
+    if post_f is not None:
+        if silence_gate_tau > 0.0:
+            gate = torch.exp(-delta.abs() / float(silence_gate_tau))
+            post_contrib = post_scale * gate * post_f
+        else:
+            post_contrib = post_scale * post_f
+        log_w = log_w + (post_contrib if sign_post_by_adv else sign_a * post_contrib)
+
+    # Bound exponent before exp() strictly wider than [log(lo), log(hi)] to prevent overflow.
+    log_lo = math.log(max(lo, 1e-6)) - 1.0
+    log_hi = math.log(hi) + 1.0
+    raw_w = torch.exp(log_w.clamp(min=log_lo, max=log_hi))
+    w = raw_w.clamp(min=lo, max=hi)
+
+    if search_score_policy is not None:
+        pol = search_score_policy.to(device=w.device)
+        # Keep annotated non-empty search weights strictly better than the saturated penalty.
+        w_pos_guard = torch.where(adv_f >= 0.0, w.clamp_min(lo + 1e-6), w.clamp_max(hi - 1e-6))
+        w = torch.where(pol > 0, w_pos_guard, w)
+        w_punish = torch.where(adv_f >= 0.0, torch.full_like(w, lo), torch.full_like(w, hi))
+        w = torch.where(pol < 0, w_punish, w)
+
+    w_eff = torch.where(effective_mask > 0.0, w, torch.ones_like(w))
+    new_adv_f = torch.nan_to_num(adv_f * w_eff * resp_f, nan=0.0, posinf=0.0, neginf=0.0)
+    evisd_bonus_f = (new_adv_f - adv_f * resp_f) * effective_mask
+    # Normalized score proxy in [-1, 1] for unified case_study logging compatibility
+    norm_score = torch.where(
+        adv_f.abs() > 1e-12,
+        ((w_eff - 1.0) * sign_a / max(lam, 1e-6)).clamp(-1.0, 1.0),
+        torch.zeros_like(w_eff),
+    )
+
+    with torch.no_grad():
+        mask_sum = resp_f.sum().clamp(min=1.0)
+        eff_sum = effective_mask.sum().clamp(min=1.0)
+        clipped = ((raw_w <= lo) | (raw_w >= hi)).to(dtype=torch.float32) * effective_mask
+        metrics = {
+            "evisd/delta_mean": ((delta * resp_f).sum() / mask_sum).item(),
+            "evisd/score_mean": ((norm_score * effective_mask).sum() / eff_sum).item(),
+            "evisd/bonus_abs_mean": ((evisd_bonus_f.abs() * effective_mask).sum() / eff_sum).item(),
+            "evisd/modulation_token_ratio": (effective_mask.sum() / mask_sum).item(),
+            "evisd/lambda": lam,
+            "evisd/tr_is_weight_mean": ((w_eff * effective_mask).sum() / eff_sum).item(),
+            "evisd/tr_is_clip_frac": (clipped.sum() / eff_sum).item(),
+        }
+        if silence_gate_tau > 0.0 and post_f is not None and gate is not None:
+            post_active = (post_f != 0) & response_mask.bool()
+            metrics["evisd/silence_gate_tau"] = float(silence_gate_tau)
+            metrics["evisd/silence_gate_mean"] = (
+                gate[post_active].mean().item() if post_active.any() else 0.0
+            )
+            overlap_active = post_active & (delta.abs() > 1e-4)
+            metrics["evisd/silence_gate_overlap_mean"] = (
+                gate[overlap_active].mean().item() if overlap_active.any() else 0.0
+            )
+
+    new_advantages = new_adv_f.to(dtype=advantages.dtype)
+    if return_intermediates:
+        intermediates = {
+            "delta": delta.detach(),
+            "evisd_score": norm_score.detach(),
+            "evisd_bonus": evisd_bonus_f.detach(),
             "advantages_before": advantages_before.detach(),
         }
         return new_advantages, metrics, intermediates

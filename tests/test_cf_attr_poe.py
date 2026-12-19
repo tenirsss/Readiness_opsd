@@ -9,7 +9,11 @@ from omegaconf import OmegaConf
 from transformers import AutoTokenizer
 
 from verl import DataProto
-from verl.trainer.ppo.evisd_utils import apply_evisd_advantage_modulation
+from verl.trainer.ppo.evisd_utils import (
+    apply_evisd_advantage_modulation,
+    apply_tr_is_advantage_modulation,
+    validate_pre_config,
+)
 from verl.trainer.ppo.post_readiness import (
     CF_ATTR_POE_MODE,
     CF_ATTR_TRAJ_POE_MODE,
@@ -919,6 +923,86 @@ def test_oracle_silence_gating():
         pass
 
 
+def test_tr_is_trust_region_importance_weighting():
+    """Verify tanh-free, beta-free PPO-clipped Self-Interventional Importance Weighting (`tr_is`)."""
+    # Rows:
+    #   0: A = +1.0 (winning), annotated non-empty (pol=+1)
+    #        tok 0: unannotated / neutral (delta=0.0), I_post=+0.5 -> w = exp(0.2*0.5) = exp(0.1)
+    #        tok 1: strong negative oracle (delta=-0.6), I_post=+1.0 -> gate=exp(-3), clipped to lo=0.8+1e-6
+    #        tok 2: mild positive oracle (delta=+0.1), I_post=0.0 -> w = exp(+0.1)
+    #        tok 3: extreme positive outlier (delta=+100.0) -> no overflow, clipped cleanly to hi=1.2
+    #   1: A = -1.0 (losing), annotated non-empty (pol=+1)
+    #        tok 0: benign unused doc (delta=0.0, I_post=-0.5) -> w = exp(-0.1) < 1 -> softened penalty (> -1.0)
+    #        tok 1: poison doc (delta=0.0, I_post=+0.5) -> w = exp(+0.1) > 1 -> stronger penalty (< -1.0)
+    #        tok 2: good pre query (delta=+0.1, I_post=0.0) -> sign(A)*delta=-0.1 -> w = exp(-0.1) -> softened
+    #        tok 3: bad pre query (delta=-0.1, I_post=0.0) -> sign(A)*delta=+0.1 -> w = exp(+0.1) -> harsher
+    #   2: A = 0.0 (ZPD zero-adv group) -> strictly 0.0 everywhere
+    #   3: A = +1.0, empty_gap (pol=-1) -> strictly clamped to punitive boundary lo=0.8 even with +delta/+I_post
+    #   4: A = -1.0, empty_gap (pol=-1) -> strictly clamped to punitive boundary hi=1.2 -> -1.2
+    adv = torch.tensor([
+        [1.0, 1.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0, -1.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0, -1.0],
+    ], dtype=torch.float32)
+    student_lp = torch.zeros_like(adv)
+    teacher_lp = torch.tensor([
+        [0.0, -0.6, 0.1, 100.0],
+        [0.0, 0.0, 0.1, -0.1],
+        [0.5, -0.5, 0.2, -0.2],
+        [0.5, 0.5, 0.5, 0.5],
+        [0.5, 0.5, 0.5, 0.5],
+    ], dtype=torch.float32)
+    post_lo = torch.tensor([
+        [0.5, 1.0, 0.0, 0.0],
+        [-0.5, 0.5, 0.0, 0.0],
+        [1.0, -1.0, 0.5, -0.5],
+        [1.0, 1.0, 1.0, 1.0],
+        [-1.0, -1.0, -1.0, -1.0],
+    ], dtype=torch.float32)
+    resp_mask = torch.ones_like(adv)
+    mod_mask = torch.ones_like(adv)
+    policy = torch.tensor([[1], [1], [1], [-1], [-1]], dtype=torch.int8)
+
+    new_adv, metrics, inter = apply_tr_is_advantage_modulation(
+        adv, student_lp, teacher_lp, resp_mask, mod_mask,
+        evisd_lambda=0.2, return_intermediates=True, search_score_policy=policy,
+        post_log_odds=post_lo, sign_post_by_adv=True, silence_gate_tau=0.2,
+    )
+    assert torch.isfinite(new_adv).all()
+    # Row 0 (A=+1)
+    assert math.isclose(new_adv[0, 0].item(), math.exp(0.1), rel_tol=1e-5)
+    assert math.isclose(new_adv[0, 1].item(), 0.8 + 1e-6, rel_tol=1e-5)
+    assert math.isclose(new_adv[0, 2].item(), math.exp(0.1), rel_tol=1e-5)
+    assert math.isclose(new_adv[0, 3].item(), 1.2, rel_tol=1e-5)
+    # Row 1 (A=-1): 4-quadrant causal ordering verified
+    assert math.isclose(new_adv[1, 0].item(), -math.exp(-0.1), rel_tol=1e-5)  # benign -> softened
+    assert math.isclose(new_adv[1, 1].item(), -math.exp(0.1), rel_tol=1e-5)   # poison -> harsher
+    assert new_adv[1, 0].item() > -1.0 > new_adv[1, 1].item()
+    assert math.isclose(new_adv[1, 2].item(), -math.exp(-0.1), rel_tol=1e-5)  # good pre -> softened
+    assert math.isclose(new_adv[1, 3].item(), -math.exp(0.1), rel_tol=1e-5)   # bad pre -> harsher
+    # Row 2 (A=0): exact ZPD zero-gating
+    assert torch.all(new_adv[2] == 0.0)
+    # Row 3 & 4: empty_gap overrides to exact trust-region punitive boundaries (0.8 * +1 and 1.2 * -1)
+    assert torch.allclose(new_adv[3], torch.full((4,), 0.8))
+    assert torch.allclose(new_adv[4], torch.full((4,), -1.2))
+    assert 0.8 <= metrics["evisd/tr_is_weight_mean"] <= 1.2
+    assert 0.0 < metrics["evisd/tr_is_clip_frac"] <= 1.0
+    assert math.isclose(metrics["evisd/silence_gate_tau"], 0.2, rel_tol=1e-6)
+    assert set(inter.keys()) == {"delta", "evisd_score", "evisd_bonus", "advantages_before"}
+
+    # Validator accepts valid tr_is and rejects lambda >= 1
+    good_cfg = OmegaConf.create({"algorithm": {"evisd": {"pre_injection_mode": "tr_is", "lambda": 0.2}}})
+    validate_pre_config(good_cfg)
+    bad_cfg = OmegaConf.create({"algorithm": {"evisd": {"pre_injection_mode": "tr_is", "lambda": 1.0}}})
+    try:
+        validate_pre_config(bad_cfg)
+        raise AssertionError("Expected ValueError for tr_is lambda >= 1")
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     test_ablate_last_observation()
     test_prepare_build_and_compute_cf_attr()
@@ -929,4 +1013,5 @@ if __name__ == "__main__":
     test_cf_attr_within_outcome_zero_covariance_bias()
     test_cf_attr_global_sigma_and_unannotated_only()
     test_oracle_silence_gating()
-    print("ALL test_cf_attr_poe, signed_direct_action, within_outcome, complementary & silence_gating CHECKS PASSED!")
+    test_tr_is_trust_region_importance_weighting()
+    print("ALL test_cf_attr_poe, signed_direct_action, within_outcome, complementary, silence_gating & tr_is CHECKS PASSED!")
