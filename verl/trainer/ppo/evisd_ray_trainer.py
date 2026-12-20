@@ -28,6 +28,12 @@ from verl.trainer.ppo.evisd_teacher import (
     load_e5_evidence_map,
 )
 from verl.trainer.ppo.df_fkl_utils import DF_FKL_PRE_MODE, build_df_fkl_mask
+from verl.trainer.ppo.hindsight_ns import (
+    HINDSIGHT_NS_MODE,
+    build_hindsight_ns_batch,
+    compute_hindsight_ns_modulation,
+    prepare_hindsight_ns_trajectories,
+)
 from verl.trainer.ppo.evisd_utils import (
     CENTERED_PRE_MODE,
     HCR_PRE_MODE,
@@ -91,6 +97,39 @@ from agent_system.multi_turn_rollout import adjust_batch
 
 class EviSDRayTrainer(RayPPOTrainer):
     """GRPO trainer that replaces broadcast credit with EviSD-modulated credit."""
+
+    def _compute_hindsight_ns(self, batch, base_advantages):
+        post = self.config.post_readiness
+        nec_mode = str(post.get("hindsight_nec_mode", "dual_max"))
+        enable_suf = bool(post.get("hindsight_enable_sufficiency", False))
+        trajs, source_attempts, win_multi_attempted = prepare_hindsight_ns_trajectories(
+            batch,
+            self.tokenizer,
+            base_advantages,
+            nec_mode=nec_mode,
+            enable_sufficiency=enable_suf,
+        )
+        hs_batch, row_map = build_hindsight_ns_batch(batch, trajs, self.tokenizer)
+        lp_tensor = None
+        if hs_batch is not None:
+            padded, pad_size = pad_dataproto_to_divisor(hs_batch, self.actor_rollout_wg.world_size)
+            out = unpad_dataproto(self.actor_rollout_wg.compute_log_prob(padded), pad_size)
+            lp_tensor = out.batch["old_log_probs"]
+        return compute_hindsight_ns_modulation(
+            batch,
+            trajs,
+            row_map,
+            lp_tensor,
+            source_attempts,
+            win_multi_attempted,
+            lambda_post=float(post.get("lambda_post", 0.2)),
+            beta_post=float(post.get("beta_post", 0.45)),
+            clip_post=float(post.get("clip_post", 3.0)),
+            enable_sufficiency=enable_suf,
+            suf_thresh=float(post.get("hindsight_suf_thresh", 0.15)),
+            dedup_doc_u=bool(post.get("dedup_doc_u", True)),
+            scale_scope=str(post.get("cf_scale_scope", "global")),
+        )
 
     def _compute_post_readiness(self, batch, privilege_stats=None):
         post = self.config.post_readiness
@@ -408,7 +447,7 @@ class EviSDRayTrainer(RayPPOTrainer):
                             batch = batch.union(ref_log_prob)
 
                     post_modulation = None
-                    if use_post:
+                    if use_post and post_mode != HINDSIGHT_NS_MODE:
                         with _timer("post_readiness", timing_raw):
                             post_modulation, post_metrics = self._compute_post_readiness(
                                 batch, privilege_stats=privilege_stats,
@@ -645,7 +684,14 @@ class EviSDRayTrainer(RayPPOTrainer):
                             metrics.update(evisd_metrics)
 
                         if use_post:
-                            if post_mode in {POE_MODE, *CF_ATTR_POE_MODES}:
+                            if post_mode == HINDSIGHT_NS_MODE:
+                                with _timer("post_readiness", timing_raw):
+                                    hs_mod, hs_metrics = self._compute_hindsight_ns(batch, base_advantages)
+                                metrics.update(hs_metrics)
+                                batch.batch["advantages"] = apply_post_readiness(
+                                    base_advantages, batch.batch["advantages"], hs_mod,
+                                )
+                            elif post_mode in {POE_MODE, *CF_ATTR_POE_MODES}:
                                 if (not (use_teacher and evisd_cfg.get("enable", False))) or df_fkl_pre:
                                     eff_post = post_modulation.to(device=base_advantages.device, dtype=base_advantages.dtype)
                                     if post_mode in CF_ATTR_POE_MODES and self.config.post_readiness.get("cf_sign_by_adv", False):

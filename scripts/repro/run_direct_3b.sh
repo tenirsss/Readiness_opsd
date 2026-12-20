@@ -255,6 +255,31 @@ case "$variant" in
                           post_readiness.beta_post=0.45
                           post_readiness.clip_post=3.0)
         ;;
+    hindsight_nec)
+        pre=False; pre_weight=0.0; frontier=False; post=True
+        extra_overrides+=(algorithm.evisd.enable_teacher=False
+                          post_readiness.mode=hindsight_ns
+                          post_readiness.hindsight_nec_mode="${EVISD_HINDSIGHT_NEC_MODE:-dual_max}"
+                          post_readiness.hindsight_enable_sufficiency=False
+                          post_readiness.dedup_doc_u=True
+                          post_readiness.cf_scale_scope=global
+                          post_readiness.lambda_post=0.2
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
+    hindsight_nec_suf)
+        pre=False; pre_weight=0.0; frontier=False; post=True
+        extra_overrides+=(algorithm.evisd.enable_teacher=False
+                          post_readiness.mode=hindsight_ns
+                          post_readiness.hindsight_nec_mode="${EVISD_HINDSIGHT_NEC_MODE:-dual_max}"
+                          post_readiness.hindsight_enable_sufficiency=True
+                          post_readiness.hindsight_suf_thresh="${EVISD_HINDSIGHT_SUF_THRESH:-0.15}"
+                          post_readiness.dedup_doc_u=True
+                          post_readiness.cf_scale_scope=global
+                          post_readiness.lambda_post=0.2
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
     cf_comp)
         frontier=False; post=True
         extra_overrides+=(post_readiness.mode=cf_attr_poe

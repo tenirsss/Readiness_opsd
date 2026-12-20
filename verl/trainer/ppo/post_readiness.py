@@ -29,6 +29,8 @@ POE_MODE = "poe_log_ratio"
 CF_ATTR_POE_MODE = "cf_attr_poe"
 CF_ATTR_TRAJ_POE_MODE = "cf_attr_traj_poe"
 CF_ATTR_POE_MODES = {CF_ATTR_POE_MODE, CF_ATTR_TRAJ_POE_MODE}
+HINDSIGHT_NS_MODE = "hindsight_ns"
+HINDSIGHT_NEC_MODES = {"dual_max", "loo_only"}
 CF_CENTER_SCOPES = {"uid_k", "uid_k_outcome", "uid_k_pos_only"}
 CF_SCALE_SCOPES = {"per_step", "global"}
 ADDITIVE_MODES = {ADDITIVE_MODE, REGIME_MODE}
@@ -79,9 +81,31 @@ def teacher_enabled(config):
 def validate_post_config(config):
     post = config.get("post_readiness", {})
     mode = readiness_mode(post)
-    if post.get("enable", False) and mode not in {LEGACY_MODE, HCR_POST_MODE, POE_MODE, *CF_ATTR_POE_MODES, *ADDITIVE_MODES}:
+    if post.get("enable", False) and mode not in {LEGACY_MODE, HCR_POST_MODE, POE_MODE, *CF_ATTR_POE_MODES, HINDSIGHT_NS_MODE, *ADDITIVE_MODES}:
         raise ValueError(f"Unknown post_readiness mode: {mode}")
     if not post_enabled(config):
+        return
+    if mode == HINDSIGHT_NS_MODE:
+        if config.algorithm.adv_estimator != "grpo":
+            raise ValueError(f"{mode} requires GRPO")
+        if config.env.env_name != "search":
+            raise ValueError(f"{mode} requires the Search environment")
+        lam = float(post.get("lambda_post", 0.2))
+        beta = float(post.get("beta_post", 0.45))
+        clip = float(post.get("clip_post", 3.0))
+        if not (math.isfinite(lam) and 0.0 <= abs(lam) < 1.0):
+            raise ValueError(f"{mode} requires finite |lambda_post| < 1")
+        if not (math.isfinite(beta) and beta >= 0.0 and math.isfinite(clip) and clip > 0.0):
+            raise ValueError(f"{mode} requires finite beta_post >= 0 and clip_post > 0")
+        nec_mode = str(post.get("hindsight_nec_mode", "dual_max"))
+        if nec_mode not in HINDSIGHT_NEC_MODES:
+            raise ValueError(f"{mode} requires hindsight_nec_mode in {sorted(HINDSIGHT_NEC_MODES)}, got {nec_mode!r}")
+        scale_scope = str(post.get("cf_scale_scope", "global"))
+        if scale_scope not in CF_SCALE_SCOPES:
+            raise ValueError(f"{mode} requires cf_scale_scope in {sorted(CF_SCALE_SCOPES)}, got {scale_scope!r}")
+        suf_thresh = float(post.get("hindsight_suf_thresh", 0.15))
+        if not math.isfinite(suf_thresh):
+            raise ValueError(f"{mode} requires finite hindsight_suf_thresh, got {suf_thresh!r}")
         return
     if mode in CF_ATTR_POE_MODES:
         if config.algorithm.adv_estimator != "grpo":
