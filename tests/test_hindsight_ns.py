@@ -221,6 +221,54 @@ def test_hindsight_ns_end_to_end():
     assert new_adv[5, tB_k1_cols[0]].item() < 1.0
     assert torch.allclose(new_adv[10], batch.batch["advantages"][10])  # losing traj untouched
 
+    # 6) Verify `hindsight_k2p_nec_suf` (enable_k1=False): skips k=1 loo rows, keeps k>=2 nec + suf
+    trajs_k2p, src_k2p, wm_k2p = prepare_hindsight_ns_trajectories(
+        batch, tok, batch.batch["advantages"],
+        nec_mode="dual_max", enable_k1=False, enable_necessity=True, enable_sufficiency=True,
+    )
+    hs_k2p, rmap_k2p = build_hindsight_ns_batch(batch, trajs_k2p, tok)
+    assert hs_k2p is not None and len(rmap_k2p) == 10  # 12 - 2 (skipped k=1 loo on tA & tB)
+    assert (0, "loo", 1) not in rmap_k2p and (1, "loo", 1) not in rmap_k2p
+    lp_k2p = torch.zeros((len(rmap_k2p), rw), dtype=torch.float32)
+    for k_key, val in [
+        ((0, "term_f", 0), -0.2), ((0, "loo", 2), -0.3), ((0, "br_f", 2), -0.2), ((0, "br_a", 2), -1.1),
+        ((0, "suf", 2), -1.5), ((0, "loo", 3), -0.22), ((0, "suf", 3), -0.25),
+        ((1, "term_f", 0), -0.2), ((1, "loo", 2), -1.2), ((1, "suf", 2), -1.4),
+    ]:
+        lp_k2p[rmap_k2p[k_key][0], :] = val
+    mod_k2p, m_k2p = compute_hindsight_ns_modulation(
+        batch, trajs_k2p, rmap_k2p, lp_k2p, src_k2p, wm_k2p,
+        lambda_post=0.2, beta_post=0.45, clip_post=3.0,
+        enable_k1=False, enable_necessity=True, enable_sufficiency=True, suf_thresh=0.15,
+    )
+    assert torch.all(mod_k2p[0] == 0.0) and torch.all(mod_k2p[5] == 0.0)  # k=1 strictly untouched
+    assert m_k2p["post_readiness/hs_u_nec_k1_mean"] == 0.0
+    assert abs(m_k2p["post_readiness/hs_signed_i_nec_mean"]) < 1e-6
+    assert torch.allclose(mod_k2p[3, tA_k3_cols], torch.full((len(tA_k3_cols),), -0.2))  # k=3 penalized
+
+    # 7) Verify `hindsight_suf_only` (enable_necessity=False): packs ONLY term_f + suf rows (5 rows!)
+    trajs_suf, src_suf, wm_suf = prepare_hindsight_ns_trajectories(
+        batch, tok, batch.batch["advantages"],
+        nec_mode="dual_max", enable_k1=False, enable_necessity=False, enable_sufficiency=True,
+    )
+    hs_suf, rmap_suf = build_hindsight_ns_batch(batch, trajs_suf, tok)
+    assert hs_suf is not None and len(rmap_suf) == 5  # 2 term_f + 3 suf
+    lp_suf = torch.zeros((len(rmap_suf), rw), dtype=torch.float32)
+    for k_key, val in [
+        ((0, "term_f", 0), -0.2), ((0, "suf", 2), -1.5), ((0, "suf", 3), -0.25),
+        ((1, "term_f", 0), -0.2), ((1, "suf", 2), -1.4),
+    ]:
+        lp_suf[rmap_suf[k_key][0], :] = val
+    mod_suf, m_suf = compute_hindsight_ns_modulation(
+        batch, trajs_suf, rmap_suf, lp_suf, src_suf, wm_suf,
+        lambda_post=0.2, beta_post=0.45, clip_post=3.0,
+        enable_k1=False, enable_necessity=False, enable_sufficiency=True, suf_thresh=0.15,
+    )
+    assert m_suf["post_readiness/hs_suf_penalized_count"] == 1.0
+    assert torch.allclose(mod_suf[3, tA_k3_cols], torch.full((len(tA_k3_cols),), -0.2))
+    # Non-redundant k=2 rows (2, 6) strictly 0.0 when necessity is disabled
+    assert torch.all(mod_suf[2] == 0.0) and torch.all(mod_suf[6] == 0.0)
+
 
 def test_validate_hindsight_ns_config():
     good = OmegaConf.create({

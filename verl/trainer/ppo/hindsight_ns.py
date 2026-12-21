@@ -107,6 +107,8 @@ def prepare_hindsight_ns_trajectories(
     advantages: torch.Tensor,
     *,
     nec_mode: str = "dual_max",
+    enable_k1: bool = True,
+    enable_necessity: bool = True,
     enable_sufficiency: bool = True,
 ) -> tuple[list[HindsightTrajectory], dict[str, list[int]], int]:
     """Extract winning multi-search (A_i > 0, K >= 2) trajectories with valid terminal <answer>."""
@@ -223,14 +225,18 @@ def prepare_hindsight_ns_trajectories(
         traj_ok = True
         for idx_k, (step, copies, columns, obs_key) in enumerate(search_entries):
             search_k = idx_k + 1
-            loo_text = _ablate_ith_observation(term_prompt_text, idx_k)
-            if loo_text is None:
-                traj_ok = False
-                break
-            loo_ids = _encode_prompt_with_shell(tokenizer, loo_text, prompt_width)
-            if loo_ids is None:
-                traj_ok = False
-                break
+            need_nec = enable_necessity and (enable_k1 or search_k >= 2)
+            loo_ids: list[int] = []
+            if need_nec:
+                loo_text = _ablate_ith_observation(term_prompt_text, idx_k)
+                if loo_text is None:
+                    traj_ok = False
+                    break
+                enc_loo = _encode_prompt_with_shell(tokenizer, loo_text, prompt_width)
+                if enc_loo is None:
+                    traj_ok = False
+                    break
+                loo_ids = enc_loo
 
             suffix_ids = None
             if enable_sufficiency and search_k >= 2:
@@ -245,7 +251,7 @@ def prepare_hindsight_ns_trajectories(
             bridge_act_ids = None
             # Only need explicit 1-step bridge scoring for intermediate 2 <= k < K
             # (for k == K, U_step == U_term identically!)
-            if nec_mode == "dual_max" and 2 <= search_k < num_k:
+            if need_nec and nec_mode == "dual_max" and 2 <= search_k < num_k:
                 next_copies = history.get(step + 1)
                 if next_copies:
                     next_row = next_copies[0]
@@ -353,7 +359,8 @@ def build_hindsight_ns_batch(batch, trajs: list[HindsightTrajectory], tokenizer)
     for t_idx, traj in enumerate(trajs):
         row_map[(t_idx, "term_f", 0)] = _append_row(traj.terminal_factual_ids, traj.terminal_answer_ids)
         for turn in traj.turns:
-            row_map[(t_idx, "loo", turn.search_k)] = _append_row(turn.loo_prompt_ids, traj.terminal_answer_ids)
+            if turn.loo_prompt_ids:
+                row_map[(t_idx, "loo", turn.search_k)] = _append_row(turn.loo_prompt_ids, traj.terminal_answer_ids)
             if turn.suffix_prompt_ids is not None:
                 row_map[(t_idx, "suf", turn.search_k)] = _append_row(turn.suffix_prompt_ids, traj.terminal_answer_ids)
             if (turn.bridge_factual_ids is not None
@@ -384,6 +391,8 @@ def compute_hindsight_ns_modulation(
     lambda_post: float = 0.2,
     beta_post: float = 0.45,
     clip_post: float = 3.0,
+    enable_k1: bool = True,
+    enable_necessity: bool = True,
     enable_sufficiency: bool = True,
     suf_thresh: float = 0.15,
     dedup_doc_u: bool = True,
@@ -419,18 +428,6 @@ def compute_hindsight_ns_modulation(
         if lp_term_f is None:
             continue
         for turn in traj.turns:
-            lp_loo = _mean_lp((t_idx, "loo", turn.search_k))
-            if lp_loo is None:
-                continue
-            u_term = lp_term_f - lp_loo
-            u_nec = u_term
-            # Intermediate bridge max for 2 <= k < K
-            lp_br_f = _mean_lp((t_idx, "br_f", turn.search_k))
-            lp_br_a = _mean_lp((t_idx, "br_a", turn.search_k))
-            if lp_br_f is not None and lp_br_a is not None:
-                u_step = lp_br_f - lp_br_a
-                u_nec = max(u_step, u_term)
-
             gap_val = None
             if enable_sufficiency and turn.search_k >= 2:
                 lp_suf = _mean_lp((t_idx, "suf", turn.search_k))
@@ -441,9 +438,22 @@ def compute_hindsight_ns_modulation(
                     if gap_val <= float(suf_thresh):
                         redundant_turns.append(turn)
 
-            u_term_by_k[turn.search_k].append(u_term)
-            u_nec_by_k[turn.search_k].append(u_nec)
-            raw_grouped[(traj.uid, turn.search_k)].append((turn, u_nec, gap_val))
+            if enable_necessity and (enable_k1 or turn.search_k >= 2):
+                lp_loo = _mean_lp((t_idx, "loo", turn.search_k))
+                if lp_loo is None:
+                    continue
+                u_term = lp_term_f - lp_loo
+                u_nec = u_term
+                # Intermediate bridge max for 2 <= k < K
+                lp_br_f = _mean_lp((t_idx, "br_f", turn.search_k))
+                lp_br_a = _mean_lp((t_idx, "br_a", turn.search_k))
+                if lp_br_f is not None and lp_br_a is not None:
+                    u_step = lp_br_f - lp_br_a
+                    u_nec = max(u_step, u_term)
+
+                u_term_by_k[turn.search_k].append(u_term)
+                u_nec_by_k[turn.search_k].append(u_nec)
+                raw_grouped[(traj.uid, turn.search_k)].append((turn, u_nec, gap_val))
 
     # Rao-Blackwell same-document pooling within each (uid, k) winning subgroup
     grouped: dict[tuple[str, int], list[tuple[HindsightSearchTurn, float]]] = {}

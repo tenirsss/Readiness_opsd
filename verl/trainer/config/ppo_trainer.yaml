@@ -310,6 +310,8 @@ post_readiness:
   cf_unannotated_only: False
   cf_silence_gate_tau: 0.0
   hindsight_nec_mode: dual_max
+  hindsight_enable_k1: True
+  hindsight_enable_necessity: True
   hindsight_enable_sufficiency: False
   hindsight_suf_thresh: 0.15
   k2p_neg_deadzone: 0.0
