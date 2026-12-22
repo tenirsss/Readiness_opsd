@@ -104,6 +104,7 @@ class EviSDRayTrainer(RayPPOTrainer):
         enable_k1 = bool(post.get("hindsight_enable_k1", True))
         enable_nec = bool(post.get("hindsight_enable_necessity", True))
         enable_suf = bool(post.get("hindsight_enable_sufficiency", False))
+        od_free = bool(post.get("hindsight_od_free", False))
         trajs, source_attempts, win_multi_attempted = prepare_hindsight_ns_trajectories(
             batch,
             self.tokenizer,
@@ -112,6 +113,7 @@ class EviSDRayTrainer(RayPPOTrainer):
             enable_k1=enable_k1,
             enable_necessity=enable_nec,
             enable_sufficiency=enable_suf,
+            od_free=od_free,
         )
         hs_batch, row_map = build_hindsight_ns_batch(batch, trajs, self.tokenizer)
         lp_tensor = None
@@ -133,6 +135,7 @@ class EviSDRayTrainer(RayPPOTrainer):
             enable_necessity=enable_nec,
             enable_sufficiency=enable_suf,
             suf_thresh=float(post.get("hindsight_suf_thresh", 0.15)),
+            od_free=od_free,
             dedup_doc_u=bool(post.get("dedup_doc_u", True)),
             scale_scope=str(post.get("cf_scale_scope", "global")),
         )

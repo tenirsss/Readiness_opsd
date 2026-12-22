@@ -269,6 +269,63 @@ def test_hindsight_ns_end_to_end():
     # Non-redundant k=2 rows (2, 6) strictly 0.0 when necessity is disabled
     assert torch.all(mod_suf[2] == 0.0) and torch.all(mod_suf[6] == 0.0)
 
+    # 8) Verify `od_free=True` de-masks symmetric overdetermination at BOTH k*=1 (PopQA 1-hop) and k*=2 (2-hop + redundant k=3)!
+    # Scenario:
+    # - tB (K=2): o_1 nailed the answer (lp_suf(2) = -0.22 -> Gap_2 = 0.02 <= 0.15 => k*=1!),
+    #   o_2 duplicated the answer so naive terminal LOO gives U_term(1) = -0.20 - (-0.23) = +0.03 (MASKED!).
+    #   Meanwhile base 0-doc prompt lp_base = -2.80 -> exact MSP gain U_msp(1) = -0.22 - (-2.80) = +2.58!
+    # - tA (K=3): o_1=hop1, o_2=hop2, o_3=redundant duplicate of o_2 (lp_suf(3) = -0.23 -> Gap_3 = 0.03 <= 0.15 => k*=2!),
+    #   lp_suf(2) = -1.60 -> naive U_term(2) = 0.05 (MASKED by o_3!), exact MSP gain U_msp(2) = -0.23 - (-1.60) = +1.37!
+    #   For tA's k=1 (k=1 < k*=2), U_term(1) = -0.20 - (-0.90) = +0.70 (unchanged).
+    # Without od_free: tA_k1 (0.70) > tB_k1 (0.03) -> wrongly penalizes tB's perfect 1-hop Turn-1!
+    # With od_free:    tB_k1 (2.58) > tA_k1 (0.70) -> properly rewards tB's 1-hop Turn-1 AND lifts tA's masked k=2!
+    trajs_od, src_od, wm_od = prepare_hindsight_ns_trajectories(
+        batch, tok, batch.batch["advantages"],
+        nec_mode="dual_max", enable_k1=True, enable_necessity=True, enable_sufficiency=True, od_free=True,
+    )
+    hs_od, rmap_od = build_hindsight_ns_batch(batch, trajs_od, tok)
+    assert hs_od is not None and len(rmap_od) == 14  # 12 + 2 base rows
+    assert (0, "base", 0) in rmap_od and (1, "base", 0) in rmap_od
+    lp_od = torch.zeros((len(rmap_od), rw), dtype=torch.float32)
+    for k_key, val in [
+        # tA (K=3, k*=2): o_3 masks o_2
+        ((0, "term_f", 0), -0.20), ((0, "base", 0), -2.80),
+        ((0, "loo", 1), -0.90),  # U_term(1)=0.70
+        ((0, "loo", 2), -0.25), ((0, "br_f", 2), -0.20), ((0, "br_a", 2), -0.25),  # masked U_term(2)=U_step(2)=0.05
+        ((0, "suf", 2), -1.60),  # Gap_2=1.40 > 0.15
+        ((0, "loo", 3), -0.22), ((0, "suf", 3), -0.23),  # Gap_3=0.03 <= 0.15 -> k*=2! U_msp(2)=-0.23-(-1.60)=1.37!
+        # tB (K=2, k*=1): o_2 masks o_1
+        ((1, "term_f", 0), -0.20), ((1, "base", 0), -2.80),
+        ((1, "loo", 1), -0.23),  # masked U_term(1)=0.03
+        ((1, "loo", 2), -0.22), ((1, "suf", 2), -0.22),  # Gap_2=0.02 <= 0.15 -> k*=1! U_msp(1)=-0.22-(-2.80)=2.58!
+    ]:
+        lp_od[rmap_od[k_key][0], :] = val
+
+    mod_no_od, _ = compute_hindsight_ns_modulation(
+        batch, trajs_od, rmap_od, lp_od, src_od, wm_od,
+        lambda_post=0.2, beta_post=0.45, clip_post=3.0,
+        enable_k1=True, enable_necessity=True, enable_sufficiency=True, suf_thresh=0.15, od_free=False,
+    )
+    mod_with_od, m_od = compute_hindsight_ns_modulation(
+        batch, trajs_od, rmap_od, lp_od, src_od, wm_od,
+        lambda_post=0.2, beta_post=0.45, clip_post=3.0,
+        enable_k1=True, enable_necessity=True, enable_sufficiency=True, suf_thresh=0.15, od_free=True,
+    )
+    # Without od_free: tB's Turn-1 was falsely penalized (< 0); WITH od_free: tB's Turn-1 is rewarded (> 0)!
+    assert mod_no_od[5, tB_k1_cols].mean().item() < 0.0
+    assert mod_with_od[5, tB_k1_cols].mean().item() > 0.0
+    assert mod_with_od[0, tA_k1_cols].mean().item() < 0.0  # zero-bias conservation within (uid, k=1)
+    assert abs(m_od["post_readiness/hs_signed_i_nec_mean"]) < 1e-6
+    assert m_od["post_readiness/hs_od_demasked_count"] == 2.0  # both tA(k*=2) and tB(k*=1) de-masked!
+    assert m_od["post_readiness/hs_od_u_lift_mean"] > 1.5
+    # Both redundant turns (tA k=3 row 3, tB k=2 row 6) penalized to -lambda_post = -0.2!
+    tB_k2_cols = trajs[1].turns[1].search_columns
+    assert torch.allclose(mod_with_od[3, tA_k3_cols], torch.full((len(tA_k3_cols),), -0.2))
+    assert torch.allclose(mod_with_od[6, tB_k2_cols], torch.full((len(tB_k2_cols),), -0.2))
+    # tA's de-masked k=2 (row 2) lifted to positive (> 0) over tB's masked k=2 (0.02)!
+    tA_k2_cols = trajs[0].turns[1].search_columns
+    assert mod_with_od[2, tA_k2_cols].mean().item() > 0.0
+
 
 def test_validate_hindsight_ns_config():
     good = OmegaConf.create({

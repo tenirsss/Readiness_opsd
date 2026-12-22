@@ -78,6 +78,8 @@ class HindsightTrajectory:
     terminal_factual_ids: list[int]
     terminal_answer_ids: list[int]
     turns: list[HindsightSearchTurn]
+    # Zero-document baseline prompt h_1 + shell (populated when od_free=True, enable_k1=True, enable_sufficiency=True)
+    base_prompt_ids: list[int] | None = None
 
 
 def _ablate_ith_observation(prompt_text: str, obs_idx: int) -> str | None:
@@ -110,6 +112,7 @@ def prepare_hindsight_ns_trajectories(
     enable_k1: bool = True,
     enable_necessity: bool = True,
     enable_sufficiency: bool = True,
+    od_free: bool = False,
 ) -> tuple[list[HindsightTrajectory], dict[str, list[int]], int]:
     """Extract winning multi-search (A_i > 0, K >= 2) trajectories with valid terminal <answer>."""
     if nec_mode not in HINDSIGHT_NEC_MODES:
@@ -221,6 +224,14 @@ def prepare_hindsight_ns_trajectories(
         if terminal_factual_ids is None:
             continue
 
+        base_prompt_ids = None
+        if od_free and enable_necessity and enable_k1 and enable_sufficiency:
+            p1_row = search_entries[0][1][0]
+            p1_ids = input_ids[p1_row, :prompt_width][prompt_mask[p1_row]]
+            if len(p1_ids) > 0:
+                p1_text = tokenizer.decode(p1_ids.tolist(), skip_special_tokens=False)
+                base_prompt_ids = _encode_prompt_with_shell(tokenizer, p1_text, prompt_width)
+
         turns: list[HindsightSearchTurn] = []
         traj_ok = True
         for idx_k, (step, copies, columns, obs_key) in enumerate(search_entries):
@@ -299,6 +310,7 @@ def prepare_hindsight_ns_trajectories(
                     terminal_factual_ids=terminal_factual_ids,
                     terminal_answer_ids=terminal_answer_ids,
                     turns=turns,
+                    base_prompt_ids=base_prompt_ids,
                 )
             )
 
@@ -358,6 +370,8 @@ def build_hindsight_ns_batch(batch, trajs: list[HindsightTrajectory], tokenizer)
     row_map: dict[tuple[int, str, int], tuple[int, int]] = {}
     for t_idx, traj in enumerate(trajs):
         row_map[(t_idx, "term_f", 0)] = _append_row(traj.terminal_factual_ids, traj.terminal_answer_ids)
+        if traj.base_prompt_ids is not None:
+            row_map[(t_idx, "base", 0)] = _append_row(traj.base_prompt_ids, traj.terminal_answer_ids)
         for turn in traj.turns:
             if turn.loo_prompt_ids:
                 row_map[(t_idx, "loo", turn.search_k)] = _append_row(turn.loo_prompt_ids, traj.terminal_answer_ids)
@@ -395,6 +409,7 @@ def compute_hindsight_ns_modulation(
     enable_necessity: bool = True,
     enable_sufficiency: bool = True,
     suf_thresh: float = 0.15,
+    od_free: bool = False,
     dedup_doc_u: bool = True,
     scale_scope: str = "global",
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -422,22 +437,36 @@ def compute_hindsight_ns_modulation(
     gap_by_k: dict[int, list[float]] = defaultdict(list)
     redundant_turns: list[HindsightSearchTurn] = []
     suf_eligible = 0
+    od_demasked_count = 0
+    od_u_lifts: list[float] = []
 
     for t_idx, traj in enumerate(trajs):
         lp_term_f = _mean_lp((t_idx, "term_f", 0))
         if lp_term_f is None:
             continue
-        for turn in traj.turns:
-            gap_val = None
-            if enable_sufficiency and turn.search_k >= 2:
-                lp_suf = _mean_lp((t_idx, "suf", turn.search_k))
-                if lp_suf is not None:
-                    gap_val = lp_term_f - lp_suf
-                    gap_by_k[turn.search_k].append(gap_val)
-                    suf_eligible += 1
-                    if gap_val <= float(suf_thresh):
-                        redundant_turns.append(turn)
+        lp_base = _mean_lp((t_idx, "base", 0))
 
+        # 1) Evaluate Sufficiency gaps for k >= 2 first to identify minimal sufficient prefix k*
+        lp_suf_by_k: dict[int, float] = {}
+        gap_by_turn_k: dict[int, float] = {}
+        k_star = traj.num_searches
+        if enable_sufficiency:
+            for turn in traj.turns:
+                if turn.search_k >= 2:
+                    lp_suf = _mean_lp((t_idx, "suf", turn.search_k))
+                    if lp_suf is not None:
+                        lp_suf_by_k[turn.search_k] = lp_suf
+                        gap_val = lp_term_f - lp_suf
+                        gap_by_turn_k[turn.search_k] = gap_val
+                        gap_by_k[turn.search_k].append(gap_val)
+                        suf_eligible += 1
+                        if gap_val <= float(suf_thresh):
+                            redundant_turns.append(turn)
+                            k_star = min(k_star, turn.search_k - 1)
+
+        # 2) Evaluate Necessity utilities, de-masking symmetric overdetermination at k == k* < K
+        for turn in traj.turns:
+            gap_val = gap_by_turn_k.get(turn.search_k)
             if enable_necessity and (enable_k1 or turn.search_k >= 2):
                 lp_loo = _mean_lp((t_idx, "loo", turn.search_k))
                 if lp_loo is None:
@@ -450,6 +479,21 @@ def compute_hindsight_ns_modulation(
                 if lp_br_f is not None and lp_br_a is not None:
                     u_step = lp_br_f - lp_br_a
                     u_nec = max(u_step, u_term)
+
+                # Overdetermination-Free Minimal-Sufficient-Prefix Necessity at k == k* < K:
+                # When suffix o_{k*+1..K} is redundant (Gap[k*+1] <= suf_thresh), redundant
+                # docs in h_T mask o_{k*}'s true LOO contribution. Evaluating LOO on the
+                # minimal sufficient prefix h_{k*+1} = (q, o_1..o_{k*}) gives exact marginal
+                # answer gain l(a* | h_{k*+1}) - l(a* | h_{k*}).
+                if od_free and enable_sufficiency and turn.search_k == k_star and k_star < traj.num_searches:
+                    lp_after = lp_suf_by_k.get(k_star + 1)
+                    lp_before = lp_base if k_star == 1 else lp_suf_by_k.get(k_star)
+                    if lp_after is not None and lp_before is not None:
+                        u_msp = lp_after - lp_before
+                        if u_msp > u_nec:
+                            od_u_lifts.append(u_msp - u_nec)
+                            u_nec = u_msp
+                        od_demasked_count += 1
 
                 u_term_by_k[turn.search_k].append(u_term)
                 u_nec_by_k[turn.search_k].append(u_nec)
@@ -545,6 +589,9 @@ def compute_hindsight_ns_modulation(
         "hs_gap_k3_mean": _mean(gap_by_k.get(3, [])),
         "hs_suf_penalized_count": float(len(redundant_turns)),
         "hs_suf_penalized_ratio": len(redundant_turns) / max(suf_eligible, 1),
+        "hs_od_demasked_count": float(od_demasked_count),
+        "hs_od_demasked_ratio": od_demasked_count / max(len(trajs), 1),
+        "hs_od_u_lift_mean": _mean(od_u_lifts),
         "hs_global_sigma": float(global_std) if all_utils else 0.0,
         "hs_i_nec_abs_mean": _mean(i_nec_abs),
         "hs_signed_i_nec_mean": _mean(i_nec_signed),

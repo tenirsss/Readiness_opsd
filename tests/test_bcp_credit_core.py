@@ -17,11 +17,14 @@ from scripts.bcp.bcp_credit_core import (
     BCPQuestionEvidence,
     DIRECT_ACT_SHELL,
     apply_bcp_dual_modulation,
+    apply_bcp_hindsight_ns_advantages,
     compute_bcp_cf_log_odds,
+    compute_bcp_hindsight_ns_modulation,
     extract_visited_docids,
     load_compressed_evidence,
     parse_single_sequence_trajectory,
     prepare_bcp_cf_pairs,
+    prepare_bcp_hindsight_ns,
     select_bcp_frontier,
 )
 
@@ -334,10 +337,95 @@ def test_ablate_preserves_budget_countdown_line():
     assert "<tool_response>\n[Budget: 12/14 turns remaining]\n</tool_response>" in p.ablated_prompt
 
 
+def test_bcp_hindsight_ns_od_free_and_budget_preservation():
+    tok = _WhitespaceTokenizer()
+    # Traj 0 (A=+1, K=3): hop1 + hop2 + redundant hop3 (with [Budget: ...] notices)
+    t0 = (
+        "<|im_start|>system\nYou are a search agent.<|im_end|>\n"
+        "<|im_start|>user\nWhere was Henrik born?<|im_end|>\n"
+        '<|im_start|>assistant\n<think>H1</think>\n<tool_call>{"name":"search","arguments":{"query":"valoria"}}</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>[docid=D1] Valoria architect Henrik.\n[Budget: 13/14 turns remaining]</tool_response><|im_end|>\n"
+        '<|im_start|>assistant\n<think>H2</think>\n<tool_call>{"name":"search","arguments":{"query":"henrik"}}</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>[docid=D2] Henrik born Kestrel Bay.\n[Budget: 12/14 turns remaining]</tool_response><|im_end|>\n"
+        '<|im_start|>assistant\n<think>H3</think>\n<tool_call>{"name":"search","arguments":{"query":"henrik bay"}}</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>[docid=D3] Henrik from Kestrel Bay.\n[Budget: 11/14 turns remaining]</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>Done</think>\nExact Answer: Kestrel Bay<|im_end|>"
+    )
+    # Traj 1 (A=+1, K=2): Turn 1 alone nailed it (k*=1!), Turn 2 duplicated it (overdetermination!)
+    t1 = (
+        "<|im_start|>system\nYou are a search agent.<|im_end|>\n"
+        "<|im_start|>user\nWhere was Henrik born?<|im_end|>\n"
+        '<|im_start|>assistant\n<think>H1</think>\n<tool_call>{"name":"search","arguments":{"query":"valoria henrik"}}</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>[docid=D12] Valoria architect Henrik born Kestrel Bay.\n[Budget: 13/14 turns remaining]</tool_response><|im_end|>\n"
+        '<|im_start|>assistant\n<think>H2</think>\n<tool_call>{"name":"search","arguments":{"query":"kestrel"}}</tool_call><|im_end|>\n'
+        "<|im_start|>user\n<tool_response>[docid=D2] Henrik born Kestrel Bay.\n[Budget: 12/14 turns remaining]</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>Done</think>\nExact Answer: Kestrel Bay<|im_end|>"
+    )
+    # Traj 2 (A=-1, K=2): losing trajectory -> must be pre-filtered out!
+    t2 = t1.replace("Kestrel Bay<|im_end|>", "Wrong City<|im_end|>")
+    trajs = [
+        {"uid": "q_bcp", "text": t0},
+        {"uid": "q_bcp", "text": t1},
+        {"uid": "q_bcp", "text": t2},
+    ]
+    max_len = max(len(tok.encode(tr["text"])) for tr in trajs) + 4
+    adv = torch.zeros((3, max_len), dtype=torch.float32)
+    adv[0] = 1.0
+    adv[1] = 1.0
+    adv[2] = -1.0
+
+    hs_trajs, queries, p_stats = prepare_bcp_hindsight_ns(
+        trajs, adv, tokenizer=tok, nec_mode="dual_max", enable_k1=True,
+        enable_necessity=True, enable_sufficiency=True, od_free=True, preserve_budget_line=True,
+    )
+    assert len(hs_trajs) == 2 and p_stats["bcp_hs/winning_multi_trajs"] == 2.0
+    # Verify [Budget: ...] preserved inside LOO ablated prompts while doc text is removed!
+    loo_t0_k2 = next(q for q in queries if q.traj_slot == 0 and q.kind == "loo" and q.search_k == 2)
+    assert "Henrik born Kestrel Bay." not in loo_t0_k2.prompt_text
+    assert "[Budget: 12/14 turns remaining]" in loo_t0_k2.prompt_text
+    assert "Valoria architect Henrik." in loo_t0_k2.prompt_text
+
+    lp_vals = {
+        # slot 0 (K=3, k*=2)
+        (0, "term_f", 0): -0.20, (0, "base", 0): -2.80,
+        (0, "loo", 1): -0.90,
+        (0, "loo", 2): -0.25, (0, "br_f", 2): -0.20, (0, "br_a", 2): -0.25,
+        (0, "suf", 2): -1.60,
+        (0, "loo", 3): -0.22, (0, "suf", 3): -0.23,
+        # slot 1 (K=2, k*=1)
+        (1, "term_f", 0): -0.20, (1, "base", 0): -2.80,
+        (1, "loo", 1): -0.23,
+        (1, "loo", 2): -0.22, (1, "suf", 2): -0.22,
+    }
+    qlps = [torch.full((len(q.target_action_ids),), lp_vals[(q.traj_slot, q.kind, q.search_k)]) for q in queries]
+    mod, m = compute_bcp_hindsight_ns_modulation(
+        hs_trajs, queries, qlps, seq_shape=(3, max_len),
+        lambda_post=0.2, beta_post=0.45, clip_post=3.0,
+        enable_k1=True, enable_necessity=True, enable_sufficiency=True,
+        suf_thresh=0.15, od_free=True, dedup_doc_u=True, scale_scope="global",
+    )
+    assert abs(m["bcp_hs/signed_i_nec_mean"]) < 1e-6
+    assert m["bcp_hs/od_demasked_count"] == 2.0
+    assert m["bcp_hs/suf_penalized_count"] == 2.0
+    # Traj 1's de-masked k=1 gets positive boost; Traj 1's redundant k=2 gets -0.2; losing Traj 2 untouched!
+    t1_k1_cols = list(hs_trajs[1].turns[0].action_token_indices)
+    t1_k2_cols = list(hs_trajs[1].turns[1].action_token_indices)
+    t0_k3_cols = list(hs_trajs[0].turns[2].action_token_indices)
+    assert mod[1, t1_k1_cols].mean().item() > 0.0
+    assert torch.allclose(mod[1, t1_k2_cols], torch.full((len(t1_k2_cols),), -0.2))
+    assert torch.allclose(mod[0, t0_k3_cols], torch.full((len(t0_k3_cols),), -0.2))
+    assert torch.all(mod[2] == 0.0)
+    new_adv = apply_bcp_hindsight_ns_advantages(adv, mod, torch.ones_like(adv))
+    assert new_adv[1, t1_k1_cols[0]].item() > 1.0
+    assert math.isclose(new_adv[1, t1_k2_cols[0]].item(), 0.8, abs_tol=1e-5)
+    assert torch.allclose(new_adv[2], adv[2])
+
+
 if __name__ == "__main__":
     test_extract_visited_docids_formats()
     test_dynamic_frontier_remaining_hop_and_empty_gap()
     test_single_sequence_parser_and_cf_pairs()
     test_wave3_zero_bias_dedup_global_sigma_and_empty_gap_override()
     test_ablate_preserves_budget_countdown_line()
+    test_bcp_hindsight_ns_od_free_and_budget_preservation()
     print("ALL test_bcp_credit_core CHECKS PASSED!")

@@ -884,3 +884,458 @@ def apply_bcp_dual_modulation(
         "bcp_evisd/modulation_token_ratio": float((effective_mask.sum() / resp.sum().clamp_min(1.0)).item()),
     }
     return new_adv, metrics
+
+
+# ---------------------------------------------------------------------------
+# 4. Zero-Annotation Overdetermination-Free Hindsight Necessity & Sufficiency
+#    for Single-Sequence Multi-Turn `tool_agent` Rollouts (BrowseComp-Plus)
+# ---------------------------------------------------------------------------
+
+HINDSIGHT_NEC_MODES = frozenset({"dual_max", "loo_only"})
+
+
+@dataclass(frozen=True)
+class BCPHindsightQuery:
+    """Single prompt + pure-action forward scoring unit for BCP Hindsight NS."""
+
+    traj_slot: int  # index into returned `trajs` list
+    kind: str  # "term_f" | "base" | "suf" | "loo" | "br_f" | "br_a"
+    search_k: int  # 0 for "term_f"/"base"; 1..K otherwise
+    prompt_text: str
+    target_action_text: str
+    prompt_ids: tuple[int, ...] = ()
+    target_action_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class BCPHindsightTurn:
+    search_k: int  # 1..K
+    obs_key: str
+    action_char_span: tuple[int, int]
+    action_token_indices: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class BCPHindsightTrajectory:
+    uid: str
+    traj_index: int  # original index in caller's `trajectories` list
+    num_searches: int
+    terminal_answer_text: str
+    turns: tuple[BCPHindsightTurn, ...]
+
+
+def prepare_bcp_hindsight_ns(
+    trajectories: Sequence[dict[str, Any]],
+    advantages: torch.Tensor,
+    *,
+    tokenizer: Any = None,
+    nec_mode: str = "dual_max",
+    enable_k1: bool = True,
+    enable_necessity: bool = True,
+    enable_sufficiency: bool = True,
+    od_free: bool = True,
+    preserve_budget_line: bool = True,
+    shell: str = DIRECT_ACT_SHELL,
+) -> tuple[list[BCPHindsightTrajectory], list[BCPHindsightQuery], dict[str, float]]:
+    """Build zero-annotation Hindsight NS scoring queries from winning multi-tool BCP rollouts.
+
+    Strictly pre-filters to winning (A_i > 0) multi-search (K >= 2) trajectories with a valid
+    terminal `answer` turn. Uses zero gold supporting evidence and zero teacher forwards.
+    Preserves `[Budget: ...]` countdown notices during tool-response ablation.
+    """
+    if nec_mode not in HINDSIGHT_NEC_MODES:
+        raise ValueError(f"Unknown nec_mode: {nec_mode!r}")
+
+    adv_cpu = advantages.detach().cpu().float()
+    hs_trajs: list[BCPHindsightTrajectory] = []
+    queries: list[BCPHindsightQuery] = []
+    total_tool_turns = 0
+    winning_multi_attempted = 0
+
+    def _encode_pair(prompt_t: str, target_t: str) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+        if tokenizer is None:
+            return (), ()
+        p_ids = tuple(tokenizer.encode(prompt_t, add_special_tokens=False))
+        a_ids = tuple(tokenizer.encode(target_t, add_special_tokens=False))
+        if not p_ids or not a_ids:
+            return None
+        return p_ids, a_ids
+
+    for traj_idx, traj in enumerate(trajectories):
+        uid = str(traj["uid"])
+        full_text = str(traj["text"])
+        shift = int(traj.get("token_offset_shift", 0))
+
+        turns = parse_single_sequence_trajectory(full_text)
+        tool_turns = [t for t in turns if t.action_type == "tool_call"]
+        total_tool_turns += len(tool_turns)
+
+        if len(tool_turns) < 2:
+            continue
+        ans_turn = next((t for t in reversed(turns) if t.action_type == "answer" and t.action_text), None)
+        if ans_turn is None or ans_turn.turn_index <= tool_turns[-1].turn_index:
+            continue
+
+        # Check winning trajectory (A_i > 0)
+        if adv_cpu.ndim == 1:
+            adv_val = float(adv_cpu[traj_idx].item())
+        else:
+            first_toks = _char_span_to_token_indices(
+                full_text, tool_turns[0].action_char_start, tool_turns[0].action_char_end,
+                tokenizer, token_offset_shift=shift,
+            )
+            col = first_toks[0] if first_toks else 0
+            col = min(max(col, 0), adv_cpu.shape[1] - 1)
+            adv_val = float(adv_cpu[traj_idx, col].item())
+        if not (math.isfinite(adv_val) and adv_val > GROUP_EPS):
+            continue
+        winning_multi_attempted += 1
+
+        # Verify all tool turns have non-empty tool responses strictly before terminal answer
+        if any(
+            t.tool_response_start is None
+            or t.tool_response_end is None
+            or not t.tool_response_inner.strip()
+            or t.tool_response_end > ans_turn.content_start
+            for t in tool_turns
+        ):
+            continue
+
+        term_prefix = full_text[: ans_turn.content_start]
+        term_prompt = term_prefix + shell
+        term_ans = ans_turn.action_text
+        enc_term = _encode_pair(term_prompt, term_ans)
+        if enc_term is None:
+            continue
+
+        traj_slot = len(hs_trajs)
+        local_queries: list[BCPHindsightQuery] = [
+            BCPHindsightQuery(
+                traj_slot=traj_slot,
+                kind="term_f",
+                search_k=0,
+                prompt_text=term_prompt,
+                target_action_text=term_ans,
+                prompt_ids=enc_term[0],
+                target_action_ids=enc_term[1],
+            )
+        ]
+
+        if od_free and enable_necessity and enable_k1 and enable_sufficiency:
+            base_prompt = full_text[: tool_turns[0].content_start] + shell
+            enc_base = _encode_pair(base_prompt, term_ans)
+            if enc_base is not None:
+                local_queries.append(
+                    BCPHindsightQuery(
+                        traj_slot=traj_slot,
+                        kind="base",
+                        search_k=0,
+                        prompt_text=base_prompt,
+                        target_action_text=term_ans,
+                        prompt_ids=enc_base[0],
+                        target_action_ids=enc_base[1],
+                    )
+                )
+
+        hs_turns: list[BCPHindsightTurn] = []
+        num_k = len(tool_turns)
+        traj_ok = True
+
+        for t_turn in tool_turns:
+            k = t_turn.search_k
+            tok_indices = _char_span_to_token_indices(
+                full_text, t_turn.action_char_start, t_turn.action_char_end,
+                tokenizer, token_offset_shift=shift,
+            )
+            obs_key = _make_obs_key(t_turn.tool_response_docids, t_turn.tool_response_inner)
+
+            if enable_sufficiency and k >= 2:
+                suf_prompt = full_text[: t_turn.content_start] + shell
+                enc_suf = _encode_pair(suf_prompt, term_ans)
+                if enc_suf is not None:
+                    local_queries.append(
+                        BCPHindsightQuery(
+                            traj_slot=traj_slot,
+                            kind="suf",
+                            search_k=k,
+                            prompt_text=suf_prompt,
+                            target_action_text=term_ans,
+                            prompt_ids=enc_suf[0],
+                            target_action_ids=enc_suf[1],
+                        )
+                    )
+
+            need_nec = enable_necessity and (enable_k1 or k >= 2)
+            if need_nec:
+                loo_prompt = (
+                    ablate_tool_response_span(
+                        term_prefix,
+                        t_turn.tool_response_start,
+                        t_turn.tool_response_end,
+                        preserve_budget_line=preserve_budget_line,
+                    )
+                    + shell
+                )
+                enc_loo = _encode_pair(loo_prompt, term_ans)
+                if enc_loo is None:
+                    traj_ok = False
+                    break
+                local_queries.append(
+                    BCPHindsightQuery(
+                        traj_slot=traj_slot,
+                        kind="loo",
+                        search_k=k,
+                        prompt_text=loo_prompt,
+                        target_action_text=term_ans,
+                        prompt_ids=enc_loo[0],
+                        target_action_ids=enc_loo[1],
+                    )
+                )
+
+                # Intermediate 1-step bridge for 2 <= k < K (at k == K, U_step == U_term)
+                if nec_mode == "dual_max" and 2 <= k < num_k and (t_turn.turn_index + 1) < len(turns):
+                    nxt = turns[t_turn.turn_index + 1]
+                    if nxt.action_text and nxt.action_type in {"tool_call", "answer"} and t_turn.tool_response_end <= nxt.content_start:
+                        nxt_prefix = full_text[: nxt.content_start]
+                        br_f_prompt = nxt_prefix + shell
+                        br_a_prompt = (
+                            ablate_tool_response_span(
+                                nxt_prefix,
+                                t_turn.tool_response_start,
+                                t_turn.tool_response_end,
+                                preserve_budget_line=preserve_budget_line,
+                            )
+                            + shell
+                        )
+                        enc_bf = _encode_pair(br_f_prompt, nxt.action_text)
+                        enc_ba = _encode_pair(br_a_prompt, nxt.action_text)
+                        if enc_bf is not None and enc_ba is not None:
+                            local_queries.append(
+                                BCPHindsightQuery(
+                                    traj_slot=traj_slot,
+                                    kind="br_f",
+                                    search_k=k,
+                                    prompt_text=br_f_prompt,
+                                    target_action_text=nxt.action_text,
+                                    prompt_ids=enc_bf[0],
+                                    target_action_ids=enc_bf[1],
+                                )
+                            )
+                            local_queries.append(
+                                BCPHindsightQuery(
+                                    traj_slot=traj_slot,
+                                    kind="br_a",
+                                    search_k=k,
+                                    prompt_text=br_a_prompt,
+                                    target_action_text=nxt.action_text,
+                                    prompt_ids=enc_ba[0],
+                                    target_action_ids=enc_ba[1],
+                                )
+                            )
+
+            hs_turns.append(
+                BCPHindsightTurn(
+                    search_k=k,
+                    obs_key=obs_key,
+                    action_char_span=(t_turn.action_char_start, t_turn.action_char_end),
+                    action_token_indices=tok_indices,
+                )
+            )
+
+        if traj_ok and len(hs_turns) == num_k:
+            hs_trajs.append(
+                BCPHindsightTrajectory(
+                    uid=uid,
+                    traj_index=traj_idx,
+                    num_searches=num_k,
+                    terminal_answer_text=term_ans,
+                    turns=tuple(hs_turns),
+                )
+            )
+            queries.extend(local_queries)
+
+    stats = {
+        "bcp_hs/winning_multi_attempted": float(winning_multi_attempted),
+        "bcp_hs/winning_multi_trajs": float(len(hs_trajs)),
+        "bcp_hs/forward_queries": float(len(queries)),
+        "bcp_hs/avg_tool_turns": total_tool_turns / max(len(trajectories), 1),
+    }
+    return hs_trajs, queries, stats
+
+
+def compute_bcp_hindsight_ns_modulation(
+    hs_trajs: Sequence[BCPHindsightTrajectory],
+    queries: Sequence[BCPHindsightQuery],
+    query_log_probs: Sequence[torch.Tensor | Sequence[float]],
+    seq_shape: tuple[int, int],
+    *,
+    lambda_post: float = 0.2,
+    beta_post: float = 0.45,
+    clip_post: float = 3.0,
+    enable_k1: bool = True,
+    enable_necessity: bool = True,
+    enable_sufficiency: bool = True,
+    suf_thresh: float = 0.15,
+    od_free: bool = True,
+    dedup_doc_u: bool = True,
+    scale_scope: str = "global",
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute bounded [-lambda_post, +lambda_post] Hindsight NS modulation scattered onto `<tool_call>` tokens."""
+    if scale_scope not in CF_SCALE_SCOPES:
+        raise ValueError(f"Unknown scale_scope: {scale_scope!r}")
+    if len(queries) != len(query_log_probs):
+        raise ValueError("queries and query_log_probs must have identical lengths")
+
+    batch_size, seq_len = seq_shape
+    mod = torch.zeros((batch_size, seq_len), dtype=torch.float32)
+
+    lp_map: dict[tuple[int, str, int], float] = {}
+    for q, lp in zip(queries, query_log_probs, strict=True):
+        t = torch.as_tensor(lp, dtype=torch.float32).reshape(-1)
+        if t.numel() == 0 or not torch.isfinite(t).all():
+            continue
+        lp_map[(q.traj_slot, q.kind, q.search_k)] = float(t.mean().item())
+
+    raw_grouped: dict[tuple[str, int], list[tuple[int, BCPHindsightTurn, float]]] = defaultdict(list)
+    u_nec_by_k: dict[int, list[float]] = defaultdict(list)
+    gap_by_k: dict[int, list[float]] = defaultdict(list)
+    redundant_turns: list[tuple[int, BCPHindsightTurn]] = []
+    suf_eligible = 0
+    od_demasked_count = 0
+    od_u_lifts: list[float] = []
+
+    for slot, traj in enumerate(hs_trajs):
+        lp_term_f = lp_map.get((slot, "term_f", 0))
+        if lp_term_f is None:
+            continue
+        lp_base = lp_map.get((slot, "base", 0))
+
+        lp_suf_by_k: dict[int, float] = {}
+        k_star = traj.num_searches
+        if enable_sufficiency:
+            for turn in traj.turns:
+                if turn.search_k >= 2:
+                    lp_suf = lp_map.get((slot, "suf", turn.search_k))
+                    if lp_suf is not None:
+                        lp_suf_by_k[turn.search_k] = lp_suf
+                        gap_val = lp_term_f - lp_suf
+                        gap_by_k[turn.search_k].append(gap_val)
+                        suf_eligible += 1
+                        if gap_val <= float(suf_thresh):
+                            redundant_turns.append((traj.traj_index, turn))
+                            k_star = min(k_star, turn.search_k - 1)
+
+        for turn in traj.turns:
+            if enable_necessity and (enable_k1 or turn.search_k >= 2):
+                lp_loo = lp_map.get((slot, "loo", turn.search_k))
+                if lp_loo is None:
+                    continue
+                u_term = lp_term_f - lp_loo
+                u_nec = u_term
+                lp_bf = lp_map.get((slot, "br_f", turn.search_k))
+                lp_ba = lp_map.get((slot, "br_a", turn.search_k))
+                if lp_bf is not None and lp_ba is not None:
+                    u_nec = max(lp_bf - lp_ba, u_term)
+
+                if od_free and enable_sufficiency and turn.search_k == k_star and k_star < traj.num_searches:
+                    lp_after = lp_suf_by_k.get(k_star + 1)
+                    lp_before = lp_base if k_star == 1 else lp_suf_by_k.get(k_star)
+                    if lp_after is not None and lp_before is not None:
+                        u_msp = lp_after - lp_before
+                        if u_msp > u_nec:
+                            od_u_lifts.append(u_msp - u_nec)
+                            u_nec = u_msp
+                        od_demasked_count += 1
+
+                u_nec_by_k[turn.search_k].append(u_nec)
+                raw_grouped[(traj.uid, turn.search_k)].append((traj.traj_index, turn, u_nec))
+
+    # Rao-Blackwell same-docid pooling within winning (uid, k) subgroups
+    grouped: dict[tuple[str, int], list[tuple[int, BCPHindsightTurn, float]]] = {}
+    all_utils: list[float] = []
+    step_utils: dict[int, list[float]] = defaultdict(list)
+
+    for key, items in raw_grouped.items():
+        _, k = key
+        if dedup_doc_u and len(items) >= 2:
+            buckets: dict[str, list[float]] = defaultdict(list)
+            for idx_item, (_, turn, u_val) in enumerate(items):
+                dkey = turn.obs_key if turn.obs_key else f"__unique_{idx_item}"
+                buckets[dkey].append(u_val)
+            means = {dk: float(np.mean(vs)) for dk, vs in buckets.items()}
+            pooled = []
+            for idx_item, (tidx, turn, _) in enumerate(items):
+                dkey = turn.obs_key if turn.obs_key else f"__unique_{idx_item}"
+                u_eff = means[dkey]
+                pooled.append((tidx, turn, u_eff))
+                all_utils.append(u_eff)
+                step_utils[k].append(u_eff)
+            grouped[key] = pooled
+        else:
+            grouped[key] = items
+            for _, _, u_val in items:
+                all_utils.append(u_val)
+                step_utils[k].append(u_val)
+
+    global_std = float(np.std(all_utils)) if len(all_utils) >= 2 else 1.0
+    if not math.isfinite(global_std) or global_std <= GROUP_EPS:
+        global_std = 1.0
+    step_sigma = {
+        k: (float(np.std(vs)) if len(vs) >= 2 and float(np.std(vs)) > GROUP_EPS else global_std)
+        for k, vs in step_utils.items()
+    }
+
+    i_nec_signed: list[float] = []
+    i_nec_abs: list[float] = []
+    active_groups = 0
+    for (_, k), items in grouped.items():
+        if len(items) < 2:
+            continue
+        active_groups += 1
+        vals = np.array([u for _, _, u in items], dtype=np.float64)
+        denom = global_std if scale_scope == "global" else step_sigma[k]
+        z = np.clip((vals - vals.mean()) / (denom + GROUP_EPS), -float(clip_post), float(clip_post))
+        mods_raw = float(beta_post) * z
+        for (tidx, turn, _), iv in zip(items, mods_raw, strict=True):
+            i_nec_signed.append(float(iv))
+            i_nec_abs.append(abs(float(iv)))
+            m_val = float(lambda_post) * math.tanh(float(iv))
+            cols = [c for c in turn.action_token_indices if 0 <= c < seq_len]
+            if cols:
+                mod[tidx, cols] = m_val
+
+    for tidx, turn in redundant_turns:
+        cols = [c for c in turn.action_token_indices if 0 <= c < seq_len]
+        if cols:
+            mod[tidx, cols] = -float(lambda_post)
+
+    def _mean(xs: Sequence[float]) -> float:
+        return float(np.mean(xs)) if len(xs) else 0.0
+
+    metrics = {
+        "bcp_hs/u_nec_k1_mean": _mean(u_nec_by_k.get(1, [])),
+        "bcp_hs/u_nec_k2_mean": _mean(u_nec_by_k.get(2, [])),
+        "bcp_hs/gap_k2_mean": _mean(gap_by_k.get(2, [])),
+        "bcp_hs/suf_penalized_count": float(len(redundant_turns)),
+        "bcp_hs/suf_penalized_ratio": len(redundant_turns) / max(suf_eligible, 1),
+        "bcp_hs/od_demasked_count": float(od_demasked_count),
+        "bcp_hs/od_demasked_ratio": od_demasked_count / max(len(hs_trajs), 1),
+        "bcp_hs/od_u_lift_mean": _mean(od_u_lifts),
+        "bcp_hs/global_sigma": float(global_std) if all_utils else 0.0,
+        "bcp_hs/i_nec_abs_mean": _mean(i_nec_abs),
+        "bcp_hs/signed_i_nec_mean": _mean(i_nec_signed),
+        "bcp_hs/active_group_ratio": active_groups / max(len(grouped), 1),
+    }
+    return mod, metrics
+
+
+def apply_bcp_hindsight_ns_advantages(
+    advantages: torch.Tensor,
+    modulation: torch.Tensor,
+    response_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Apply bounded Hindsight NS modulation: A_hat = A + |A| * mod, strictly preserving sign and zero-adv groups."""
+    adv = torch.nan_to_num(advantages.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    m = torch.nan_to_num(modulation.to(device=adv.device, dtype=adv.dtype), nan=0.0, posinf=0.0, neginf=0.0)
+    resp = response_mask.to(device=adv.device, dtype=adv.dtype)
+    return torch.nan_to_num((adv + adv.abs() * m) * resp, nan=0.0, posinf=0.0, neginf=0.0).to(dtype=advantages.dtype)
