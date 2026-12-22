@@ -13,6 +13,7 @@ from verl import DataProto
 from verl.trainer.ppo.hindsight_ns import (
     HINDSIGHT_NS_MODE,
     _ablate_ith_observation,
+    apply_hindsight_ns_advantages,
     build_hindsight_ns_batch,
     compute_hindsight_ns_modulation,
     prepare_hindsight_ns_trajectories,
@@ -45,7 +46,9 @@ def _make_row(tokenizer, prompt_str, resp_str, prompt_width, resp_width):
 
 
 def test_ablate_ith_observation():
+    # Include the literal instructional placeholder `<documents> </documents>` from SEARCH_TEMPLATE!
     p3 = (
+        "History where <search> </search> wrapped queries and <documents> </documents> wrapped results:\n"
         "Step 1:<documents>Doc A</documents>\n"
         "Step 2:<documents>Doc B</documents>\n"
         "Step 3:<documents>Doc C</documents>\n"
@@ -54,6 +57,7 @@ def test_ablate_ith_observation():
     a1 = _ablate_ith_observation(p3, 1)
     a2 = _ablate_ith_observation(p3, 2)
     assert "<documents></documents>" in a0 and "Doc A" not in a0 and "Doc B" in a0 and "Doc C" in a0
+    assert "<documents> </documents>" in a0  # header placeholder untouched!
     assert "<documents></documents>" in a1 and "Doc B" not in a1 and "Doc A" in a1 and "Doc C" in a1
     assert "<documents></documents>" in a2 and "Doc C" not in a2 and "Doc A" in a2 and "Doc B" in a2
     assert _ablate_ith_observation(p3, 3) is None
@@ -355,9 +359,196 @@ def test_validate_hindsight_ns_config():
     except ValueError:
         pass
 
+    bad_gold = OmegaConf.create({
+        "algorithm": {"adv_estimator": "grpo", "evisd": {"enable": False}},
+        "env": {"env_name": "search"},
+        "post_readiness": {
+            "enable": True, "mode": HINDSIGHT_NS_MODE,
+            "lambda_post": 0.2, "beta_post": 0.45, "clip_post": 3.0,
+            "hindsight_use_gold_answer": False,
+            "hindsight_include_losing": True,
+        },
+    })
+    try:
+        validate_post_config(bad_gold)
+        raise AssertionError("Expected ValueError when include_losing=True without use_gold_answer=True")
+    except ValueError:
+        pass
+
+
+def test_unified_y_star_all_regimes():
+    """Verify unified y*-anchored Hindsight NS across ALL regimes:
+    - Losing trajectories (A < 0, including timeout without <answer>): protects evidence-finding hop, deepens junk hop
+    - Single-search K=1 trajectories: included via exact 1-doc LOO
+    - All-wrong hard groups (A == 0, R <= 0): rescued ONLY when max U >= aw_min_u, exact zero-mean
+    - All-wrong pure-junk groups (max U < aw_min_u) and all-correct groups (A == 0, R > 0): strictly 0.0
+    """
+    tok = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    pw, rw = 256, 48
+
+    def _p(docs):
+        hist = " ".join(f"Step {i+1}: <search> q{i+1} </search> <documents> {d} </documents>" for i, d in enumerate(docs))
+        return f"Question: alpha beta {hist}"
+
+    def _r_search(q):
+        return f"<think> think </think> <search> {q} </search>"
+
+    def _r_ans(a):
+        return f"<think> done </think> <answer> {a} </answer>"
+
+    rows_spec = []
+
+    def add_row(uid, tuid, step, p_text, r_text, fb, adv, ep_r, target="paris", q="Where is Eiffel?"):
+        rows_spec.append((uid, tuid, step, p_text, r_text, fb, adv, ep_r, target, q))
+
+    # 1) Mixed group q_mix: 2 losing K=2 trajs (one answers wrong, one TIMES OUT with NO <answer>!) + 2 winning K=1 trajs
+    # Losing traj L1 (has <answer> wrong, retrieved good gold doc on k=1!)
+    add_row("q_mix", "L1", 0, _p([]), _r_search("good hop"), "<documents> gold france </documents>", -1.0, 0.0)
+    add_row("q_mix", "L1", 1, _p(["gold france"]), _r_search("bad hop2"), "<documents> noise two </documents>", -1.0, 0.0)
+    add_row("q_mix", "L1", 2, _p(["gold france", "noise two"]), _r_ans("london"), "", -1.0, 0.0)
+    # Losing traj L2 (TIMEOUT: 2 searches, NO <answer> turn! Junk doc on k=1, good doc on k=2)
+    add_row("q_mix", "L2", 0, _p([]), _r_search("junk hop"), "<documents> junk one </documents>", -1.0, 0.0)
+    add_row("q_mix", "L2", 1, _p(["junk one"]), _r_search("gold hop2"), "<documents> gold paris </documents>", -1.0, 0.0)
+    # Two winning K=1 trajs W1 (good doc) & W2 (weak doc)
+    add_row("q_mix", "W1", 0, _p([]), _r_search("exact entity"), "<documents> eiffel paris </documents>", +1.0, 1.0)
+    add_row("q_mix", "W1", 1, _p(["eiffel paris"]), _r_ans("paris"), "", +1.0, 1.0)
+    add_row("q_mix", "W2", 0, _p([]), _r_search("vague entity"), "<documents> vague europe </documents>", +1.0, 1.0)
+    add_row("q_mix", "W2", 1, _p(["vague europe"]), _r_ans("paris"), "", +1.0, 1.0)
+
+    # 2) All-wrong hard group q_aw_good (A=0, ep_r=0): AW1 finds gold doc (U=1.5), AW2 misses (U=0.05) -> RESCUED!
+    add_row("q_aw_good", "AW1", 0, _p([]), _r_search("smart q"), "<documents> gold clue </documents>", 0.0, 0.0)
+    add_row("q_aw_good", "AW1", 1, _p(["gold clue"]), _r_ans("wrong"), "", 0.0, 0.0)
+    add_row("q_aw_good", "AW2", 0, _p([]), _r_search("dumb q"), "<documents> trash text </documents>", 0.0, 0.0)
+    add_row("q_aw_good", "AW2", 1, _p(["trash text"]), _r_ans("wrong"), "", 0.0, 0.0)
+
+    # 3) All-wrong pure-junk group q_aw_junk (A=0, ep_r=0): max U = 0.20 < 0.50 -> STAYS 0.0!
+    add_row("q_aw_junk", "AJ1", 0, _p([]), _r_search("junk a"), "<documents> noise a </documents>", 0.0, 0.0)
+    add_row("q_aw_junk", "AJ1", 1, _p(["noise a"]), _r_ans("wrong"), "", 0.0, 0.0)
+    add_row("q_aw_junk", "AJ2", 0, _p([]), _r_search("junk b"), "<documents> noise b </documents>", 0.0, 0.0)
+    add_row("q_aw_junk", "AJ2", 1, _p(["noise b"]), _r_ans("wrong"), "", 0.0, 0.0)
+
+    # 4) All-correct group q_all_corr (A=0, ep_r=1.0): NEVER rescued / stays 0.0!
+    add_row("q_all_corr", "AC1", 0, _p([]), _r_search("easy a"), "<documents> easy doc a </documents>", 0.0, 1.0)
+    add_row("q_all_corr", "AC1", 1, _p(["easy doc a"]), _r_ans("paris"), "", 0.0, 1.0)
+    add_row("q_all_corr", "AC2", 0, _p([]), _r_search("easy b"), "<documents> easy doc b </documents>", 0.0, 1.0)
+    add_row("q_all_corr", "AC2", 1, _p(["easy doc b"]), _r_ans("paris"), "", 0.0, 1.0)
+
+    N = len(rows_spec)
+    in_ids = torch.zeros((N, pw + rw), dtype=torch.long)
+    attn = torch.zeros((N, pw + rw), dtype=torch.long)
+    resps = torch.zeros((N, rw), dtype=torch.long)
+    rmask = torch.zeros((N, rw), dtype=torch.long)
+    advs = torch.zeros((N, rw), dtype=torch.float32)
+
+    for idx, (_, _, _, p_t, r_t, _, a_val, _, _, _) in enumerate(rows_spec):
+        p_ids = tok.encode(p_t, add_special_tokens=False)
+        r_ids = tok.encode(r_t, add_special_tokens=False)
+        pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+        in_ids[idx, :] = pad_id
+        resps[idx, :] = pad_id
+        in_ids[idx, pw - len(p_ids):pw] = torch.tensor(p_ids)
+        attn[idx, pw - len(p_ids):pw] = 1
+        in_ids[idx, pw:pw + len(r_ids)] = torch.tensor(r_ids)
+        attn[idx, pw:pw + len(r_ids)] = 1
+        resps[idx, :len(r_ids)] = torch.tensor(r_ids)
+        rmask[idx, :len(r_ids)] = 1
+        advs[idx, :len(r_ids)] = a_val
+
+    batch = DataProto.from_dict(
+        tensors={"input_ids": in_ids, "attention_mask": attn, "responses": resps, "response_mask": rmask, "advantages": advs},
+        non_tensors={
+            "uid": np.array([x[0] for x in rows_spec], dtype=object),
+            "traj_uid": np.array([x[1] for x in rows_spec], dtype=object),
+            "turn_step": np.array([x[2] for x in rows_spec], dtype=object),
+            "search_feedback": np.array([x[5] for x in rows_spec], dtype=object),
+            "is_action_valid": np.array([True] * N, dtype=object),
+            "data_source": np.array(["hotpotqa"] * N, dtype=object),
+            "episode_rewards": np.array([x[7] for x in rows_spec], dtype=np.float32),
+            "env_kwargs": np.array([{"question": x[9], "ground_truth": {"target": [x[8]]}} for x in rows_spec], dtype=object),
+        },
+    )
+
+    trajs, src_att, wm = prepare_hindsight_ns_trajectories(
+        batch, tok, advs,
+        nec_mode="dual_max", enable_k1=True, enable_necessity=True, enable_sufficiency=True,
+        od_free=True, use_gold_answer=True, include_losing=True, include_k1_trajs=True, all_wrong_rescue=True,
+    )
+    # Expected 8 eligible trajs: L1, L2 (timeout!), W1, W2, AW1, AW2, AJ1, AJ2 (AC1 & AC2 excluded because ep_r=1.0!)
+    t_by_id = {t.traj_uid: (idx, t) for idx, t in enumerate(trajs)}
+    assert set(t_by_id.keys()) == {"L1", "L2", "W1", "W2", "AW1", "AW2", "AJ1", "AJ2"}, f"got {set(t_by_id.keys())}"
+    assert t_by_id["L1"][1].regime == -1 and t_by_id["L2"][1].regime == -1
+    assert t_by_id["W1"][1].regime == 1 and t_by_id["W2"][1].regime == 1
+    assert t_by_id["AW1"][1].regime == 0 and t_by_id["AJ1"][1].regime == 0
+
+    hs_batch, rmap = build_hindsight_ns_batch(batch, trajs, tok)
+    assert hs_batch is not None
+    # Verify NO suf/base/br rows created for losing or all-wrong trajs!
+    for tid in ("L1", "L2", "AW1", "AW2", "AJ1", "AJ2"):
+        slot = t_by_id[tid][0]
+        assert (slot, "base", 0) not in rmap
+        assert (slot, "suf", 2) not in rmap
+
+    lp = torch.zeros((len(rmap), rw), dtype=torch.float32)
+
+    def set_lp(tid, kind, k, val):
+        slot = t_by_id[tid][0]
+        lp[rmap[(slot, kind, k)][0], :] = val
+
+    # L1: k=1 good (U=1.8), k=2 junk (U=0.05); L2 (timeout): k=1 junk (U=0.05), k=2 good (U=1.6)
+    set_lp("L1", "term_f", 0, -0.4); set_lp("L1", "loo", 1, -2.2); set_lp("L1", "loo", 2, -0.45)
+    set_lp("L2", "term_f", 0, -0.5); set_lp("L2", "loo", 1, -0.55); set_lp("L2", "loo", 2, -2.1)
+    # W1 (K=1): U=2.0; W2 (K=1): U=0.2
+    set_lp("W1", "term_f", 0, -0.2); set_lp("W1", "loo", 1, -2.2)
+    set_lp("W2", "term_f", 0, -0.5); set_lp("W2", "loo", 1, -0.7)
+    # AW1 finds real y* evidence (U=1.5 >= 0.50), AW2 misses (U=0.05) -> RESCUED!
+    set_lp("AW1", "term_f", 0, -0.5); set_lp("AW1", "loo", 1, -2.0)
+    set_lp("AW2", "term_f", 0, -2.5); set_lp("AW2", "loo", 1, -2.55)
+    # AJ1 & AJ2 both junk (max U = 0.20 < 0.50) -> NOT rescued!
+    set_lp("AJ1", "term_f", 0, -2.4); set_lp("AJ1", "loo", 1, -2.6)
+    set_lp("AJ2", "term_f", 0, -2.5); set_lp("AJ2", "loo", 1, -2.55)
+
+    mod, aw_adv, m = compute_hindsight_ns_modulation(
+        batch, trajs, rmap, lp, src_att, wm,
+        lambda_post=0.2, beta_post=0.45, clip_post=3.0,
+        enable_k1=True, enable_necessity=True, enable_sufficiency=True,
+        suf_thresh=0.15, od_free=True, all_wrong_rescue=True, aw_lambda=0.15, aw_min_u=0.50,
+        return_aw_adv=True,
+    )
+    new_adv = apply_hindsight_ns_advantages(advs, advs, mod, aw_adv)
+
+    # 1) Exact zero covariance bias across EVERY regime (+1, -1, 0)!
+    assert abs(m["post_readiness/hs_signed_i_nec_win_mean"]) < 1e-6
+    assert abs(m["post_readiness/hs_signed_i_nec_lose_mean"]) < 1e-6
+    assert abs(m["post_readiness/hs_signed_i_nec_aw_mean"]) < 1e-6
+    assert m["post_readiness/hs_aw_active_groups"] == 1.0  # ONLY q_aw_good, NOT q_aw_junk or q_all_corr!
+
+    # 2) Losing trajectories (A=-1.0): L1's good k=1 PROTECTED (> -1.0, < 0.0), L2's junk k=1 BLAMED (< -1.0)!
+    l1_k1_cols = t_by_id["L1"][1].turns[0].search_columns
+    l2_k1_cols = t_by_id["L2"][1].turns[0].search_columns
+    l2_k2_cols = t_by_id["L2"][1].turns[1].search_columns
+    assert -1.0 < new_adv[0, l1_k1_cols[0]].item() < 0.0
+    assert new_adv[3, l2_k1_cols[0]].item() < -1.0
+    assert -1.0 < new_adv[4, l2_k2_cols[0]].item() < 0.0  # L2 timeout k=2 good hop protected!
+
+    # 3) Winning K=1 trajectories: W1 boosted > 1.0, W2 trimmed < 1.0
+    w1_cols = t_by_id["W1"][1].turns[0].search_columns
+    w2_cols = t_by_id["W2"][1].turns[0].search_columns
+    assert new_adv[5, w1_cols[0]].item() > 1.0
+    assert 0.0 < new_adv[7, w2_cols[0]].item() < 1.0
+
+    # 4) All-wrong rescue: AW1 > 0 (<= 0.15), AW2 < 0 (>= -0.15), exact opposite signs; AJ1/AJ2/AC1/AC2 strictly 0.0!
+    aw1_cols = t_by_id["AW1"][1].turns[0].search_columns
+    aw2_cols = t_by_id["AW2"][1].turns[0].search_columns
+    assert 0.0 < new_adv[9, aw1_cols[0]].item() <= 0.15
+    assert -0.15 <= new_adv[11, aw2_cols[0]].item() < 0.0
+    assert math.isclose(new_adv[9, aw1_cols[0]].item() + new_adv[11, aw2_cols[0]].item(), 0.0, abs_tol=1e-6)
+    for untouched_row in (13, 14, 15, 16, 17, 18, 19, 20):
+        assert torch.all(new_adv[untouched_row] == 0.0)
+
 
 if __name__ == "__main__":
     test_ablate_ith_observation()
     test_hindsight_ns_end_to_end()
     test_validate_hindsight_ns_config()
+    test_unified_y_star_all_regimes()
     print("ALL test_hindsight_ns CHECKS PASSED!")

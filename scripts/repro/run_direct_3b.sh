@@ -299,6 +299,28 @@ case "$variant" in
                           post_readiness.beta_post=0.45
                           post_readiness.clip_post=3.0)
         ;;
+    unified_y_star_ns)
+        pre=False; pre_weight=0.0; frontier=False; post=True
+        extra_overrides+=(algorithm.evisd.enable_teacher=False
+                          post_readiness.mode=hindsight_ns
+                          post_readiness.hindsight_nec_mode="${EVISD_HINDSIGHT_NEC_MODE:-dual_max}"
+                          post_readiness.hindsight_enable_k1=True
+                          post_readiness.hindsight_enable_necessity=True
+                          post_readiness.hindsight_enable_sufficiency=True
+                          post_readiness.hindsight_suf_thresh="${EVISD_HINDSIGHT_SUF_THRESH:-0.15}"
+                          post_readiness.hindsight_od_free="${EVISD_HINDSIGHT_OD_FREE:-True}"
+                          post_readiness.hindsight_use_gold_answer=True
+                          post_readiness.hindsight_include_losing="${EVISD_HINDSIGHT_INCLUDE_LOSING:-True}"
+                          post_readiness.hindsight_include_k1_trajs="${EVISD_HINDSIGHT_INCLUDE_K1_TRAJS:-True}"
+                          post_readiness.hindsight_all_wrong_rescue="${EVISD_HINDSIGHT_ALL_WRONG_RESCUE:-True}"
+                          post_readiness.hindsight_aw_lambda="${EVISD_HINDSIGHT_AW_LAMBDA:-0.15}"
+                          post_readiness.hindsight_aw_min_u="${EVISD_HINDSIGHT_AW_MIN_U:-0.50}"
+                          post_readiness.dedup_doc_u=True
+                          post_readiness.cf_scale_scope=global
+                          post_readiness.lambda_post=0.2
+                          post_readiness.beta_post=0.45
+                          post_readiness.clip_post=3.0)
+        ;;
     hindsight_k2p_nec_suf)
         pre=False; pre_weight=0.0; frontier=False; post=True
         extra_overrides+=(algorithm.evisd.enable_teacher=False

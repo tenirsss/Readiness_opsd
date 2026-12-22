@@ -30,6 +30,7 @@ from verl.trainer.ppo.evisd_teacher import (
 from verl.trainer.ppo.df_fkl_utils import DF_FKL_PRE_MODE, build_df_fkl_mask
 from verl.trainer.ppo.hindsight_ns import (
     HINDSIGHT_NS_MODE,
+    apply_hindsight_ns_advantages,
     build_hindsight_ns_batch,
     compute_hindsight_ns_modulation,
     prepare_hindsight_ns_trajectories,
@@ -105,6 +106,10 @@ class EviSDRayTrainer(RayPPOTrainer):
         enable_nec = bool(post.get("hindsight_enable_necessity", True))
         enable_suf = bool(post.get("hindsight_enable_sufficiency", False))
         od_free = bool(post.get("hindsight_od_free", False))
+        use_gold = bool(post.get("hindsight_use_gold_answer", False))
+        include_losing = bool(post.get("hindsight_include_losing", False))
+        include_k1_trajs = bool(post.get("hindsight_include_k1_trajs", False))
+        all_wrong_rescue = bool(post.get("hindsight_all_wrong_rescue", False))
         trajs, source_attempts, win_multi_attempted = prepare_hindsight_ns_trajectories(
             batch,
             self.tokenizer,
@@ -114,6 +119,10 @@ class EviSDRayTrainer(RayPPOTrainer):
             enable_necessity=enable_nec,
             enable_sufficiency=enable_suf,
             od_free=od_free,
+            use_gold_answer=use_gold,
+            include_losing=include_losing,
+            include_k1_trajs=include_k1_trajs,
+            all_wrong_rescue=all_wrong_rescue,
         )
         hs_batch, row_map = build_hindsight_ns_batch(batch, trajs, self.tokenizer)
         lp_tensor = None
@@ -138,6 +147,10 @@ class EviSDRayTrainer(RayPPOTrainer):
             od_free=od_free,
             dedup_doc_u=bool(post.get("dedup_doc_u", True)),
             scale_scope=str(post.get("cf_scale_scope", "global")),
+            all_wrong_rescue=all_wrong_rescue,
+            aw_lambda=float(post.get("hindsight_aw_lambda", 0.15)),
+            aw_min_u=float(post.get("hindsight_aw_min_u", 0.50)),
+            return_aw_adv=True,
         )
 
     def _compute_post_readiness(self, batch, privilege_stats=None):
@@ -695,10 +708,10 @@ class EviSDRayTrainer(RayPPOTrainer):
                         if use_post:
                             if post_mode == HINDSIGHT_NS_MODE:
                                 with _timer("post_readiness", timing_raw):
-                                    hs_mod, hs_metrics = self._compute_hindsight_ns(batch, base_advantages)
+                                    hs_mod, hs_aw_adv, hs_metrics = self._compute_hindsight_ns(batch, base_advantages)
                                 metrics.update(hs_metrics)
-                                batch.batch["advantages"] = apply_post_readiness(
-                                    base_advantages, batch.batch["advantages"], hs_mod,
+                                batch.batch["advantages"] = apply_hindsight_ns_advantages(
+                                    base_advantages, batch.batch["advantages"], hs_mod, hs_aw_adv,
                                 )
                             elif post_mode in {POE_MODE, *CF_ATTR_POE_MODES}:
                                 if (not (use_teacher and evisd_cfg.get("enable", False))) or df_fkl_pre:

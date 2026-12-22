@@ -106,6 +106,15 @@ def validate_post_config(config):
         suf_thresh = float(post.get("hindsight_suf_thresh", 0.15))
         if not math.isfinite(suf_thresh):
             raise ValueError(f"{mode} requires finite hindsight_suf_thresh, got {suf_thresh!r}")
+        use_gold = bool(post.get("hindsight_use_gold_answer", False))
+        if (bool(post.get("hindsight_include_losing", False))
+                or bool(post.get("hindsight_include_k1_trajs", False))
+                or bool(post.get("hindsight_all_wrong_rescue", False))) and not use_gold:
+            raise ValueError(f"{mode} losing/k1/all_wrong extensions require hindsight_use_gold_answer=True")
+        aw_lam = float(post.get("hindsight_aw_lambda", 0.15))
+        aw_min_u = float(post.get("hindsight_aw_min_u", 0.50))
+        if not (math.isfinite(aw_lam) and 0.0 <= aw_lam < 1.0 and math.isfinite(aw_min_u)):
+            raise ValueError(f"{mode} requires 0 <= hindsight_aw_lambda < 1 and finite hindsight_aw_min_u")
         return
     if mode in CF_ATTR_POE_MODES:
         if config.algorithm.adv_estimator != "grpo":

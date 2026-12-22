@@ -315,6 +315,12 @@ post_readiness:
   hindsight_enable_sufficiency: False
   hindsight_suf_thresh: 0.15
   hindsight_od_free: False
+  hindsight_use_gold_answer: False
+  hindsight_include_losing: False
+  hindsight_include_k1_trajs: False
+  hindsight_all_wrong_rescue: False
+  hindsight_aw_lambda: 0.15
+  hindsight_aw_min_u: 0.50
   k2p_neg_deadzone: 0.0
   group_gate_mode: all
   lambda_post: 0.2
